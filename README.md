@@ -1,5 +1,7 @@
 # ReTrack
 
+[![Release](https://img.shields.io/github/v/release/yur1o/ReTrack?label=release)](../../releases/latest) [![License](https://img.shields.io/github/license/yur1o/ReTrack?color=orange)](LICENSE)
+
 Records what you do with the mouse and keyboard on Windows, and plays it back.
 
 <img src="assets/window.png" width="520" alt="The ReTrack window with a list of macros">
@@ -32,9 +34,9 @@ The compact view is a small bar with only the buttons:
 
 ## Credits
 
-[<img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" height="64" alt="Made with Slint">](https://slint.dev)
+[![Made with Slint](https://img.shields.io/badge/made%20with-Slint-2379F4)](https://slint.dev) [![Font: Montserrat](https://img.shields.io/badge/font-Montserrat-7440E0)](https://github.com/JulietaUla/Montserrat) [![Icons: Feather](https://img.shields.io/badge/icons-Feather-7440E0)](https://feathericons.com)
 
-Font: [Montserrat](https://github.com/JulietaUla/Montserrat). Some icons are based on [Feather](https://feathericons.com). The licenses of everything inside the program are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+The licenses of everything inside the program are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 
 ## License
 
