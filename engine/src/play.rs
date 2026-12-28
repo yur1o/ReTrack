@@ -1,0 +1,622 @@
+use crate::{
+    model::{Action, Button, Macro},
+    target::win,
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Repeat { Once, Times(u32), For(Duration), Forever }
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlayOptions { pub repeat: Repeat, pub speed: f64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Finished,
+    Stopped,
+    /// The macro's window is not open
+    WindowMissing,
+    /// Windows refused the input, for example because the game runs as administrator
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Progress {
+    /// Full runs done
+    pub loops: u32,
+    /// Position in the current run, 0 to 1
+    pub position: f32,
+    /// Time played, without pauses
+    pub elapsed: Duration,
+}
+
+/// How often to look where the window is
+const LOOK: Duration = Duration::from_millis(100);
+/// Further behind than this means the PC slept or froze
+const STALL: Duration = Duration::from_millis(250);
+
+pub struct Player(Arc<Shared>);
+
+struct Shared {
+    stop: AtomicBool,
+    paused: AtomicBool,
+    wake: win::Event,
+    /// Set once nothing more will be sent
+    idle: win::Event,
+    clock: Mutex<Clock>,
+    /// One run at the chosen speed
+    length: Duration,
+}
+
+struct Clock {
+    start: Instant,
+    /// Set while the clock stands still
+    frozen: Option<Instant>,
+    /// When the current run began
+    run: Duration,
+    loops: u32,
+}
+
+impl Clock {
+    fn played(&self) -> Duration {
+        self.frozen.unwrap_or_else(Instant::now).saturating_duration_since(self.start)
+    }
+    fn freeze(&mut self) {
+        self.frozen = Some(self.frozen.unwrap_or_else(Instant::now));
+    }
+    fn resume(&mut self) {
+        if let Some(since) = self.frozen.take() {
+            self.start += since.elapsed();
+        }
+    }
+}
+
+impl Player {
+    /// on_end runs once, on the player's own thread
+    pub fn start(m: Arc<Macro>, o: PlayOptions, on_end: impl FnOnce(End, Progress) + Send + 'static) -> Player {
+        let speed = if o.speed.is_finite() && o.speed > 0.0 { o.speed } else { 1.0 };
+        let now = Instant::now();
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            wake: win::Event::new(false),
+            idle: win::Event::new(true),
+            clock: Mutex::new(Clock { start: now, frozen: Some(now), run: Duration::ZERO, loops: 0 }),
+            length: scale(m.duration(), speed),
+        });
+        let player = Player(shared.clone());
+        thread::spawn(move || {
+            let _pixels = win::real_pixels();
+            win::top_priority();
+            let limit = if let Repeat::For(time) = o.repeat { time } else { Duration::MAX };
+            let mut run = Run {
+                m: &m,
+                shared: &shared,
+                speed,
+                limit,
+                sleeper: win::Sleeper::new(),
+                window: None,
+                held: Vec::new(),
+                cursor: None,
+            };
+            let end = run.play(o.repeat).err().unwrap_or(End::Finished);
+            run.release();
+            shared.clock.lock().unwrap().freeze();
+            shared.idle.set();
+            on_end(end, shared.progress());
+        });
+        player
+    }
+    pub fn set_paused(&self, paused: bool) {
+        self.0.paused.store(paused, SeqCst);
+        self.0.wake.set();
+    }
+    /// Returns once no more input will be sent and every held key is released
+    pub fn stop(&self) {
+        self.0.stop.store(true, SeqCst);
+        self.0.wake.set();
+        self.0.idle.wait();
+    }
+    pub fn progress(&self) -> Progress {
+        self.0.progress()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Shared {
+    fn progress(&self) -> Progress {
+        let clock = self.clock.lock().unwrap();
+        let elapsed = clock.played();
+        let run = elapsed.saturating_sub(clock.run).as_secs_f32();
+        let position = (run / self.length.as_secs_f32().max(1e-6)).min(1.0);
+        Progress { loops: clock.loops, position, elapsed }
+    }
+}
+
+/// Recorded microseconds to playing time
+fn scale(micros: u64, speed: f64) -> Duration {
+    Duration::from_micros((micros as f64 / speed) as u64)
+}
+
+/// When the next run starts. Very short macros get a rest so they cannot fill the CPU.
+fn next_run(run: Duration, length: Duration, now: Duration) -> Duration {
+    if length < Duration::from_millis(1) { now + Duration::from_millis(1) } else { run + length }
+}
+
+/// Recorded position to screen position
+fn to_screen(x: i32, y: i32, recorded: (i32, i32), place: win::Place) -> (i32, i32) {
+    let axis = |v: i32, start: i32, was: i32, is: i32| {
+        if was <= 0 || was == is { start.saturating_add(v) } else { start + (v as f64 * is as f64 / was as f64).round() as i32 }
+    };
+    (axis(x, place.x, recorded.0, place.width), axis(y, place.y, recorded.1, place.height))
+}
+
+/// Keeps the list of what is down, as the steps that pressed it
+fn track(held: &mut Vec<Action>, action: Action) {
+    let (pressed, down) = match action {
+        Action::Key { key, down } => (Action::Key { key, down: true }, down),
+        Action::Button { button, down } => (Action::Button { button, down: true }, down),
+        _ => return,
+    };
+    held.retain(|h| *h != pressed);
+    if down {
+        held.push(pressed);
+    }
+}
+
+fn released(pressed: Action) -> Action {
+    match pressed {
+        Action::Key { key, .. } => Action::Key { key, down: false },
+        Action::Button { button, .. } => Action::Button { button, down: false },
+        other => other,
+    }
+}
+
+struct Window {
+    hwnd: HWND,
+    place: win::Place,
+    /// None means look again before the next step
+    looked: Option<Instant>,
+}
+
+struct Run<'a> {
+    m: &'a Macro,
+    shared: &'a Shared,
+    speed: f64,
+    limit: Duration,
+    sleeper: win::Sleeper,
+    window: Option<Window>,
+    held: Vec<Action>,
+    /// Last Move, to put the cursor back after a pause
+    cursor: Option<Action>,
+}
+
+impl Run<'_> {
+    fn play(&mut self, repeat: Repeat) -> Result<(), End> {
+        if self.m.steps.is_empty() {
+            return Ok(());
+        }
+        self.focus()?;
+        self.shared.clock.lock().unwrap().resume();
+        let runs = match repeat {
+            Repeat::Once => 1,
+            Repeat::Times(n) => n as u64,
+            Repeat::For(_) | Repeat::Forever => u64::MAX,
+        };
+        let mut start = Duration::ZERO;
+        for run in 0..runs {
+            if run > 0 {
+                let mut clock = self.shared.clock.lock().unwrap();
+                start = next_run(start, self.shared.length, clock.played());
+                clock.run = start;
+            }
+            let mut waited = 0;
+            for step in &self.m.steps {
+                waited += step.wait;
+                self.wait_until(start + scale(waited, self.speed))?;
+                self.act(step.action)?;
+            }
+            self.release();
+            self.shared.clock.lock().unwrap().loops += 1;
+        }
+        Ok(())
+    }
+
+    fn wait_until(&mut self, due: Duration) -> Result<(), End> {
+        loop {
+            if self.shared.stop.load(SeqCst) {
+                return Err(End::Stopped);
+            }
+            if self.shared.paused.load(SeqCst) {
+                self.pause()?;
+            }
+            self.look()?;
+            let now = self.shared.clock.lock().unwrap().played();
+            if now >= self.limit {
+                return Err(End::Finished);
+            }
+            if now >= due {
+                // After a long stall carry on from here instead of rushing to catch up
+                if now - due > STALL {
+                    self.shared.clock.lock().unwrap().start += now - due;
+                }
+                return Ok(());
+            }
+            let mut left = due.min(self.limit) - now;
+            if self.window.is_some() {
+                left = left.min(LOOK);
+            }
+            self.sleeper.sleep(left, &self.shared.wake);
+        }
+    }
+
+    fn pause(&mut self) -> Result<(), End> {
+        self.shared.clock.lock().unwrap().freeze();
+        let held = self.held.clone();
+        self.release();
+        while self.shared.paused.load(SeqCst) {
+            self.shared.wake.wait();
+            if self.shared.stop.load(SeqCst) {
+                return Err(End::Stopped);
+            }
+        }
+        self.focus()?;
+        for action in self.cursor.into_iter().chain(held) {
+            self.act(action)?;
+        }
+        self.shared.clock.lock().unwrap().resume();
+        Ok(())
+    }
+
+    /// Brings the macro's window to the front
+    fn focus(&mut self) -> Result<(), End> {
+        let Some(target) = &self.m.target else { return Ok(()) };
+        let hwnd = match &self.window {
+            Some(window) => window.hwnd,
+            None => win::find(target).ok_or(End::WindowMissing)?,
+        };
+        for _ in 0..100 {
+            if unsafe { IsWindow(hwnd) } == 0 {
+                return Err(End::WindowMissing);
+            }
+            if win::to_front(hwnd) {
+                let place = win::place(hwnd).ok_or(End::WindowMissing)?;
+                self.window = Some(Window { hwnd, place, looked: Some(Instant::now()) });
+                return Ok(());
+            }
+            self.sleeper.sleep(Duration::from_millis(10), &self.shared.wake);
+            if self.shared.stop.load(SeqCst) {
+                return Err(End::Stopped);
+            }
+        }
+        Err(End::Blocked)
+    }
+
+    /// Checks now and then where the window is
+    fn look(&mut self) -> Result<(), End> {
+        let Some(window) = &mut self.window else { return Ok(()) };
+        if window.looked.is_some_and(|t| t.elapsed() < LOOK) {
+            return Ok(());
+        }
+        let place = win::place(window.hwnd).ok_or(End::WindowMissing)?;
+        // While a button is down the macro may be dragging this window, and following it would run away
+        if !self.held.iter().any(|h| matches!(h, Action::Button { .. })) {
+            window.place = place;
+        }
+        window.looked = Some(Instant::now());
+        Ok(())
+    }
+
+    fn act(&mut self, action: Action) -> Result<(), End> {
+        track(&mut self.held, action);
+        let mut on_screen = action;
+        match action {
+            Action::Move { x, y } => {
+                self.cursor = Some(action);
+                if let (Some(window), Some(target)) = (&self.window, &self.m.target) {
+                    let (x, y) = to_screen(x, y, (target.width, target.height), window.place);
+                    on_screen = Action::Move { x, y };
+                }
+            }
+            // With the cursor locked by the game there is no position to go back to
+            Action::MoveBy { .. } if !self.held.contains(&Action::Button { button: Button::Right, down: true }) => {
+                self.cursor = None;
+            }
+            Action::Button { down: false, .. } => {
+                if let Some(window) = &mut self.window {
+                    window.looked = None;
+                }
+            }
+            _ => {}
+        }
+        if win::send(&[win::input(on_screen)]) { Ok(()) } else { Err(End::Blocked) }
+    }
+
+    fn release(&mut self) {
+        // An administrator window in front can refuse it, so try for a second
+        for _ in 0..20 {
+            self.held.reverse();
+            self.held.retain(|&pressed| !win::send(&[win::input(released(pressed))]));
+            self.held.reverse();
+            if self.held.is_empty() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.held.clear();
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::Step, target::{self, win::testing::*}};
+    use std::sync::{OnceLock, mpsc};
+    use windows_sys::Win32::{System::Threading::GetCurrentThread, UI::WindowsAndMessaging::*};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+    fn steps(list: &[(u64, Action)]) -> Arc<Macro> {
+        Arc::new(Macro { steps: list.iter().map(|&(wait, action)| Step { wait, action }).collect(), target: None })
+    }
+    fn options(repeat: Repeat) -> PlayOptions {
+        PlayOptions { repeat, speed: 1.0 }
+    }
+    /// Plays it and gives the end
+    fn play(m: Arc<Macro>, o: PlayOptions) -> (Player, mpsc::Receiver<(End, Progress)>) {
+        let (send, end) = mpsc::channel();
+        (Player::start(m, o, move |e, p| send.send((e, p)).unwrap()), end)
+    }
+
+    #[test]
+    fn schedule() {
+        assert_eq!(scale(3_000_000, 2.0), ms(1500));
+        assert_eq!(scale(1, 0.5), Duration::from_micros(2));
+        // From the planned start, not from the late now
+        assert_eq!(next_run(ms(10), ms(5), ms(17)), ms(15));
+        assert_eq!(next_run(ms(10), Duration::ZERO, ms(17)), ms(18));
+    }
+
+    #[test]
+    fn positions_follow_and_scale_with_the_window() {
+        let place = win::Place { x: -500, y: 30, width: 1600, height: 900 };
+        assert_eq!(to_screen(10, 20, (1600, 900), place), (-490, 50));
+        assert_eq!(to_screen(10, -15, (800, 450), place), (-480, 0));
+        assert_eq!(to_screen(10, 20, (0, 0), place), (-490, 50));
+    }
+
+    #[test]
+    fn held_list() {
+        let mut held = Vec::new();
+        for a in [key(F13, true), key(F14, true), key(F13, true), Action::Move { x: 1, y: 1 }, key(F14, false)] {
+            track(&mut held, a);
+        }
+        assert_eq!(held, [key(F13, true)]);
+    }
+
+    #[test]
+    fn nothing_to_play_ends_at_once() {
+        let (_player, end) = play(steps(&[]), options(Repeat::Forever));
+        assert_eq!(end.recv_timeout(ms(500)).unwrap().0, End::Finished);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_timing_and_cpu() {
+        let mut list = Vec::new();
+        let mut total = 0;
+        let mut n = 0u64;
+        while total < 5_000_000 {
+            let wait = 1000 + (n * 7919) % 4001;
+            list.push((wait, key(if n / 2 % 2 == 0 { F13 } else { F14 }, n % 2 == 0)));
+            total += wait;
+            n += 1;
+        }
+        let per_micro = cycles_per_micro();
+        let watch = Watch::start();
+        let (send, end) = mpsc::channel();
+        let player = Player::start(steps(&list), options(Repeat::Once), move |e, p| {
+            send.send((e, p, cycles(unsafe { GetCurrentThread() }))).unwrap();
+        });
+        let (how, progress, used) = end.recv_timeout(ms(8000)).unwrap();
+        assert_eq!((how, progress.loops, progress.position), (End::Finished, 1, 1.0));
+        let start = player.0.clock.lock().unwrap().start;
+        let seen = watch.stop();
+        assert_eq!(seen.len(), list.len());
+        let mut due = 0;
+        let mut late: Vec<i64> = seen.iter().zip(&list).map(|(s, l)| {
+            due += l.0;
+            s.0.duration_since(start).as_micros() as i64 - due as i64
+        }).collect();
+        let last = *late.last().unwrap();
+        late.sort();
+        let cpu = used as f64 / per_micro / total as f64 * 100.0;
+        println!(
+            "{} steps in 5 s, late by median {} us, 99% {} us, worst {} us, last step {} us. CPU {cpu:.2}% of one core",
+            late.len(), late[late.len() / 2], late[late.len() * 99 / 100], late[late.len() - 1], last,
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn stop_interrupts_a_long_wait_and_releases() {
+        for paused in [false, true] {
+            let watch = Watch::start();
+            let (player, end) = play(steps(&[(0, key(F13, true)), (60_000_000, key(F13, false))]), options(Repeat::Forever));
+            thread::sleep(ms(100));
+            player.set_paused(paused);
+            thread::sleep(ms(50));
+            let before = Instant::now();
+            player.stop();
+            println!("stop took {:?}, paused: {paused}", before.elapsed());
+            player.stop();
+            assert_eq!(end.recv_timeout(ms(500)).unwrap().0, End::Stopped);
+            let seen: Vec<_> = watch.stop().iter().map(|s| (s.1, s.2)).collect();
+            assert_eq!(seen, [(F13.vk, true), (F13.vk, false)]);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn stop_from_inside_on_end() {
+        static PLAYER: OnceLock<Player> = OnceLock::new();
+        let (send, done) = mpsc::channel();
+        PLAYER.get_or_init(|| Player::start(steps(&[(50_000, key(F13, false))]), options(Repeat::Once), move |e, _| {
+            PLAYER.get().unwrap().stop();
+            send.send(e).unwrap();
+        }));
+        assert_eq!(done.recv_timeout(ms(1000)), Ok(End::Finished));
+    }
+
+    #[test]
+    #[ignore]
+    fn pause_lets_go_and_presses_again() {
+        let watch = Watch::start();
+        let (player, end) = play(steps(&[(0, key(F13, true)), (300_000, key(F13, false))]), options(Repeat::Once));
+        thread::sleep(ms(100));
+        player.set_paused(true);
+        thread::sleep(ms(50));
+        let before = player.progress().elapsed;
+        thread::sleep(ms(400));
+        assert_eq!(player.progress().elapsed, before);
+        player.set_paused(false);
+        let (how, progress) = end.recv_timeout(ms(1000)).unwrap();
+        assert_eq!(how, End::Finished);
+        assert!((295..330).contains(&progress.elapsed.as_millis()), "{progress:?}");
+        let downs: Vec<_> = watch.stop().iter().map(|s| s.2).collect();
+        assert_eq!(downs, [true, false, true, false]);
+    }
+
+    #[test]
+    #[ignore]
+    fn time_limit_and_short_loops() {
+        let (_p, end) = play(steps(&[(60_000_000, key(F13, false))]), options(Repeat::For(ms(200))));
+        let (how, progress) = end.recv_timeout(ms(1000)).unwrap();
+        assert_eq!((how, progress.loops), (End::Finished, 0));
+        assert!((200..215).contains(&progress.elapsed.as_millis()), "{progress:?}");
+
+        // No waiting at all, forever
+        let per_micro = cycles_per_micro();
+        let (send, end) = mpsc::channel();
+        let player = Player::start(steps(&[(0, Action::MoveBy { dx: 0, dy: 0 })]), options(Repeat::Forever), move |_, p| {
+            send.send((p.loops, cycles(unsafe { GetCurrentThread() }))).unwrap();
+        });
+        thread::sleep(ms(500));
+        player.stop();
+        let (loops, used) = end.recv_timeout(ms(500)).unwrap();
+        println!("empty loop: {loops} runs in 500 ms, CPU {:.1}% of one core", used as f64 / per_micro / 5000.0);
+        assert!(loops <= 501);
+
+        let (_p, end) = play(steps(&[(10_000, key(F13, false))]), PlayOptions { repeat: Repeat::Times(10), speed: 2.0 });
+        let (_, progress) = end.recv_timeout(ms(500)).unwrap();
+        assert_eq!(progress.loops, 10);
+        assert!((50..60).contains(&progress.elapsed.as_millis()), "{progress:?}");
+    }
+
+    /// Someone may touch the mouse meanwhile, so a wrong pixel gets a few more tries
+    #[test]
+    #[ignore]
+    fn moves_land_on_the_exact_pixel() {
+        let _pixels = win::real_pixels();
+        let home = win::cursor();
+        for (dx, dy) in [(3, 0), (2, 1), (-1, 2), (-3, -3), (1, -2), (0, 0)] {
+            let to = (home.0 + dx, home.1 + dy);
+            let landed = (0..5).any(|_| {
+                win::send(&[win::input(Action::Move { x: to.0, y: to.1 })]);
+                win::cursor() == to
+            });
+            assert!(landed, "wanted {to:?}, got {:?}", win::cursor());
+        }
+    }
+
+    /// Puts a small window under the cursor and nudges it 3 pixels while a macro plays
+    #[test]
+    #[ignore]
+    fn follows_a_window_that_moves() {
+        let _pixels = win::real_pixels();
+        let front = unsafe { GetForegroundWindow() };
+        let home = win::cursor();
+        let window = TestWindow::open(false);
+        let hwnd = window.hwnd as HWND;
+        let shift = |dx: i32, dy: i32| unsafe {
+            let mut r = windows_sys::Win32::Foundation::RECT::default();
+            GetWindowRect(hwnd, &mut r);
+            SetWindowPos(hwnd, std::ptr::null_mut(), r.left + dx, r.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        };
+        let place = win::place(hwnd).unwrap();
+        shift(home.0 - place.x - 10, home.1 - place.y - 10);
+        let to = Action::Move { x: 10, y: 10 };
+        let m = Macro { target: win::describe(hwnd), ..Macro::clone(&steps(&[(0, to), (300_000, to)])) };
+        let (_p, end) = play(Arc::new(m), options(Repeat::Once));
+        thread::sleep(ms(100));
+        let first = win::cursor();
+        shift(3, 2);
+        assert_eq!(end.recv_timeout(ms(1500)).unwrap().0, End::Finished);
+        let second = win::cursor();
+        win::send(&[win::input(Action::Move { x: home.0, y: home.1 })]);
+        win::to_front(front);
+        assert_eq!((first, second), (home, (home.0 + 3, home.1 + 2)));
+    }
+
+    /// Shows a small window for about a second
+    #[test]
+    #[ignore]
+    fn follows_the_window_and_notices_it_close() {
+        let _pixels = win::real_pixels();
+        let front = unsafe { GetForegroundWindow() };
+        let home = win::cursor();
+        let mut window = TestWindow::open(true);
+        let hwnd = window.hwnd as HWND;
+        let target = win::describe(hwnd).unwrap();
+        assert_eq!(target.title, "ReTrack test");
+        let place = win::place(hwnd).unwrap();
+        assert_eq!(target::origin(&target), Some((place.x, place.y)));
+
+        // Turning the camera: movement must arrive as recorded, even with pointer acceleration on
+        let turns = [(1, 0), (7, -3), (-20, 11), (13, -9), (-1, 1)];
+        let list: Vec<_> = turns.iter().map(|&(dx, dy)| (2000, Action::MoveBy { dx, dy })).collect();
+        let (_p, end) = play(steps(&list), options(Repeat::Once));
+        assert_eq!(end.recv_timeout(ms(500)).unwrap().0, End::Finished);
+        thread::sleep(ms(50));
+        assert_eq!(window.raw.try_iter().collect::<Vec<_>>(), turns);
+        win::send(&[win::input(Action::Move { x: home.0, y: home.1 })]);
+
+        // Minimized first, so it has to be restored
+        unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        let m = Macro { target: Some(target), ..Macro::clone(&steps(&[(60_000_000, key(F13, false))])) };
+        let (player, end) = play(Arc::new(m), options(Repeat::Once));
+        let began = Instant::now();
+        while unsafe { GetForegroundWindow() } != hwnd && began.elapsed() < ms(1500) {
+            thread::sleep(ms(5));
+        }
+        println!("in front after {:?}", began.elapsed());
+        assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
+        thread::sleep(ms(300));
+        assert!(player.progress().elapsed > ms(100));
+        window.close();
+        let closed = Instant::now();
+        assert_eq!(end.recv_timeout(ms(1000)).unwrap().0, End::WindowMissing);
+        println!("noticed it closed after {:?}", closed.elapsed());
+        win::to_front(front);
+    }
+}

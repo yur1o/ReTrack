@@ -1,0 +1,155 @@
+import { T, Icons } from "theme.slint";
+import { Cap, IconBtn, DragArea } from "controls.slint";
+import { Api, Mode, View } from "api.slint";
+
+// A button of the bar. Too small for tooltips, so the title says what it does.
+component Tool inherits IconBtn {
+    size: 36px;
+    tip: false;
+}
+
+export component Compact inherits Rectangle {
+    in property <string> state;
+    in property <color> ink;
+    property <bool> idle: Api.mode == Mode.idle;
+    property <bool> recording: Api.mode == Mode.recording;
+    property <bool> clicking: Api.mode == Mode.clicking;
+    property <bool> playing: Api.mode == Mode.playing || Api.mode == Mode.paused;
+    property <string> hint: open.hover ? open.label
+        : record.hover ? record.label
+        : play.hover ? play.label
+        : middle.hover ? middle.label
+        : clicker.hover ? clicker.label
+        : gear.hover ? gear.label
+        : full.hover ? full.label : "";
+    width: 280px;
+    height: 78px;
+
+    pure function with-key(text: string, key: string) -> string {
+        key == "" ? text : text + " (" + key + ")"
+    }
+
+    HorizontalLayout {
+        x: 0;
+        y: 1px;
+        height: 32px;
+        padding-left: 12px;
+        padding-right: 1px;
+        Rectangle {
+            horizontal-stretch: 1;
+            DragArea { }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    width: 8px;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.ink;
+                    }
+                }
+                Cap {
+                    horizontal-stretch: 1;
+                    accessible-live-region: polite;
+                    text: root.hint != "" ? root.hint
+                        : !root.idle ? root.state + "  " + Api.time
+                        : "ReTrack";
+                    color: root.hint != "" || root.idle ? T.text : root.ink;
+                }
+            }
+        }
+        Tool {
+            size: 32px;
+            icon: Icons.min;
+            label: "Minimize";
+            clicked => { Api.minimize(); }
+        }
+        Tool {
+            size: 32px;
+            icon: Icons.close;
+            label: "Close ReTrack";
+            closes: true;
+            clicked => { Api.close(); }
+        }
+    }
+
+    HorizontalLayout {
+        x: 0;
+        y: 34px;
+        height: 36px;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 2px;
+        alignment: space-between;
+        open := Tool {
+            icon: Icons.folder;
+            label: "Open a macro";
+            enabled: root.idle;
+            clicked => { Api.import(); }
+        }
+        record := Tool {
+            icon: root.recording ? Icons.stop : Icons.record;
+            label: root.with-key(root.recording ? "Stop recording" : "Record", Api.hotkeys[0].key);
+            ink: T.red;
+            alarm: root.recording;
+            enabled: root.idle || root.recording;
+            clicked => { Api.record(); }
+        }
+        play := Tool {
+            icon: root.playing ? Icons.stop : Icons.play;
+            label: root.with-key(root.playing ? "Stop" : "Play", Api.hotkeys[1].key);
+            primary: !root.playing;
+            alarm: root.playing;
+            enabled: root.playing || (root.idle && Api.has-macro);
+            clicked => { Api.play(); }
+        }
+        // Repeat cannot change while playing, so its place is free for pause
+        middle := Tool {
+            icon: !root.playing ? Icons.repeat : Api.mode == Mode.paused ? Icons.play : Icons.pause;
+            label: root.playing ? root.with-key(Api.mode == Mode.paused ? "Resume" : "Pause", Api.hotkeys[2].key)
+                : Api.repeat == 0 ? "Repeat is off"
+                : Api.repeat == 1 ? "Repeats " + Api.repeat-times + (Api.repeat-times == 1 ? " time" : " times")
+                : Api.repeat == 2 ? "Repeats for " + Api.repeat-minutes + " min" : "Repeats until stopped";
+            filled: root.playing;
+            ink: root.playing || Api.repeat != 0 ? T.text : T.muted;
+            enabled: root.playing || root.idle;
+            clicked => {
+                if (root.playing) {
+                    Api.pause();
+                } else {
+                    Api.repeat = Api.repeat == 0 ? 3 : 0;
+                    Api.options-changed();
+                }
+            }
+        }
+        clicker := Tool {
+            icon: root.clicking ? Icons.stop : Icons.click;
+            label: root.with-key(root.clicking ? "Stop clicking" : "Auto clicker", Api.hotkeys[3].key);
+            alarm: root.clicking;
+            enabled: root.idle || root.clicking;
+            clicked => { Api.toggle-clicker(); }
+        }
+        gear := Tool {
+            icon: Icons.gear;
+            label: "Settings";
+            enabled: root.idle;
+            clicked => { Api.view = View.settings; }
+        }
+        full := Tool {
+            icon: Icons.expand;
+            label: "Full view";
+            clicked => {
+                Api.compact = false;
+                Api.settings-changed();
+            }
+        }
+    }
+    if root.playing: Rectangle {
+        x: 1px;
+        y: root.height - 3px;
+        width: (root.width - 2px) * max(0, min(1, Api.progress));
+        height: 2px;
+        background: root.ink;
+    }
+}

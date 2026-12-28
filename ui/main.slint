@@ -1,0 +1,587 @@
+import { T, Icons } from "theme.slint";
+import { Card, Txt, Title, Cap, Kbd, Btn, IconBtn, LinkBtn, Segmented, NumField, Stepper, Switch, ListView, Focus } from "controls.slint";
+import { Api, Mode, View } from "api.slint";
+
+// What the window remembers while other views are open
+export global Memory {
+    in-out property <bool> clicker-open;
+    in-out property <int> row;
+}
+
+component RunCard inherits Card {
+    property <bool> idle: Api.mode == Mode.idle;
+    property <bool> recording: Api.mode == Mode.recording;
+    property <bool> paused: Api.mode == Mode.paused;
+    property <bool> playing: Api.mode == Mode.playing || root.paused;
+    property <bool> first: Api.macros.length == 0 && !Api.has-macro;
+    // Long hotkeys need the room of the icons
+    property <bool> icons: (Api.hotkeys[0].key + Api.hotkeys[1].key + Api.hotkeys[2].key).character-count <= 12;
+    live: root.playing || root.recording;
+    live-ink: root.recording ? T.red : T.accent-ink;
+
+    Rectangle {
+        height: 44px;
+        HorizontalLayout {
+            y: 0px;
+            height: 40px;
+            spacing: 16px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Title {
+                    text: root.recording ? "New recording" : Api.has-macro ? Api.macro-name : root.first ? "Record your first macro" : "No macro open";
+                }
+                Cap {
+                    accessible-live-region: polite;
+                    text: root.playing || root.recording ? Api.count
+                        : Api.has-macro ? Api.macro-detail + (Api.target-name == "" ? "" : "  ·  follows " + Api.target-name)
+                        : root.first ? "It repeats your clicks, keys and camera turns" : "Pick one below or record a new one";
+                    color: root.recording ? T.red : root.paused ? T.amber : root.playing ? T.accent-ink : T.muted;
+                }
+            }
+            if root.playing || root.recording: Text {
+                horizontal-stretch: 0;
+                min-width: self.preferred-width;
+                text: Api.time;
+                font-size: 32px;
+                letter-spacing: -0.3px;
+                color: T.text;
+                vertical-alignment: center;
+            }
+        }
+        if root.playing: Rectangle {
+            y: 47px;
+            height: 2px;
+            border-radius: 1px;
+            background: T.line;
+            accessible-role: progress-indicator;
+            accessible-label: "Progress";
+            accessible-value: round(Api.progress * 100) + "%";
+            Rectangle {
+                x: 0px;
+                width: parent.width * max(0, min(1, Api.progress));
+                border-radius: 1px;
+                background: root.paused ? T.amber : T.accent-ink;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Btn {
+            height: 44px;
+            preferred-width: 134px;
+            text: root.recording ? "Stop" : "Record";
+            icon: root.recording ? Icons.stop : Icons.record;
+            icon-ink: T.red;
+            show-icon: root.icons;
+            key: Api.hotkeys[0].key;
+            alarm: root.recording;
+            enabled: root.idle || root.recording;
+            clicked => { Api.record(); }
+        }
+        Btn {
+            height: 44px;
+            preferred-width: 146px;
+            primary: !root.playing;
+            alarm: root.playing;
+            icon-ink: root.playing ? T.red : white;
+            text: root.playing ? "Stop" : "Play";
+            icon: root.playing ? Icons.stop : Icons.play;
+            show-icon: root.icons;
+            key: Api.hotkeys[1].key;
+            enabled: root.playing || (root.idle && Api.has-macro);
+            clicked => { Api.play(); }
+        }
+        Btn {
+            height: 44px;
+            preferred-width: 144px;
+            text: root.paused ? "Resume" : "Pause";
+            icon: root.paused ? Icons.play : Icons.pause;
+            show-icon: root.icons;
+            key: Api.hotkeys[2].key;
+            enabled: root.playing;
+            clicked => { Api.pause(); }
+        }
+    }
+
+    if root.first: VerticalLayout {
+        padding-top: 4px;
+        spacing: 8px;
+        for step[i] in [
+            { before: "Press", key: Api.hotkeys[0].key, after: "or click Record" },
+            { before: "Do the thing you want repeated", key: "", after: "" },
+            { before: "Press", key: Api.hotkeys[0].key, after: "again to stop, then play it back" },
+        ]: HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+            Txt { width: 12px; text: i + 1; color: T.muted; }
+            Txt { text: step.before; color: T.soft; min-width: self.preferred-width; }
+            if step.key != "": Kbd { text: step.key; horizontal-stretch: 0; }
+            Txt { text: step.after; color: T.soft; horizontal-stretch: 1; }
+        }
+    }
+
+    if !root.first: HorizontalLayout {
+        spacing: 12px;
+        Cap { width: 44px; text: "Repeat"; color: T.soft; }
+        Segmented {
+            label: "Repeat";
+            options: ["Once", "Times", "Minutes", "Until stopped"];
+            value: Api.repeat;
+            enabled: root.idle;
+            picked(i) => {
+                Api.repeat = i;
+                Api.options-changed();
+            }
+        }
+        if Api.repeat == 1: NumField {
+            horizontal-stretch: 1;
+            label: "Times";
+            low: 1;
+            high: 100000;
+            value: Api.repeat-times;
+            enabled: root.idle;
+            set(v) => {
+                Api.repeat-times = v;
+                Api.options-changed();
+            }
+        }
+        if Api.repeat == 2: NumField {
+            horizontal-stretch: 1;
+            label: "Minutes";
+            low: 1;
+            high: 10080;
+            value: Api.repeat-minutes;
+            enabled: root.idle;
+            set(v) => {
+                Api.repeat-minutes = v;
+                Api.options-changed();
+            }
+        }
+        if Api.repeat != 1 && Api.repeat != 2: Rectangle { horizontal-stretch: 1; }
+    }
+
+    if !root.first: HorizontalLayout {
+        spacing: 12px;
+        Cap { width: 44px; text: "Speed"; color: T.soft; }
+        Stepper {
+            label: "Speed";
+            low: 0.1;
+            high: 10;
+            step: Api.speed < 2 ? 0.1 : 0.5;
+            precision: 100;
+            suffix: "x";
+            field: 60px;
+            value: Api.speed;
+            enabled: root.idle;
+            set(v) => {
+                Api.speed = v;
+                Api.options-changed();
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Switch {
+            horizontal-stretch: 0;
+            max-width: self.min-width;
+            text: "Follow window";
+            on: Api.follow-window;
+            enabled: root.idle;
+            clicked => {
+                Api.follow-window = !Api.follow-window;
+                Api.options-changed();
+            }
+        }
+    }
+}
+
+component MacroRow inherits Rectangle {
+    in property <string> name;
+    in property <string> length;
+    in property <string> steps;
+    in property <bool> selected;
+    in property <bool> renaming;
+    in property <bool> asking;
+    in property <bool> enabled;
+    callback pick();
+    callback edit();
+    callback ask();
+    callback delete();
+    callback rename();
+    callback renamed(string);
+    callback cancel();
+
+    accessible-role: list-item;
+    accessible-label: root.name + ", " + root.length + ", " + root.steps;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.pick(); }
+
+    height: 40px;
+    border-radius: 8px;
+    background: root.selected ? T.raised : touch.has-hover && root.enabled ? T.raised.with-alpha(0.5) : transparent;
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.pick(); }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 4px;
+            spacing: 8px;
+            if !root.renaming: Txt {
+                horizontal-stretch: 1;
+                text: root.name;
+                color: !root.enabled && !root.selected ? T.off : T.text;
+            }
+            if root.renaming: Rectangle {
+                horizontal-stretch: 1;
+                Rectangle {
+                    x: -9px;
+                    width: parent.width + 9px;
+                    height: 32px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: T.accent-ink;
+                    background: T.bg;
+                    clip: true;
+                    input := TextInput {
+                        x: 9px;
+                        width: parent.width - 17px;
+                        height: parent.height;
+                        text: root.name;
+                        font-size: 14px;
+                        color: T.text;
+                        selection-background-color: T.accent;
+                        selection-foreground-color: white;
+                        vertical-alignment: center;
+                        accessible-label: "New name";
+                        init => {
+                            self.focus();
+                            self.select-all();
+                        }
+                        accepted => { root.renamed(self.text); }
+                        key-pressed(e) => {
+                            if (e.text == Key.Escape) {
+                                root.cancel();
+                                return accept;
+                            }
+                            reject
+                        }
+                        changed has-focus => {
+                            if (!self.has-focus) {
+                                root.renamed(self.text);
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                width: root.renaming ? 0px : 176px;
+                if !root.renaming && !root.asking && !(root.enabled && (root.selected || touch.has-hover)): HorizontalLayout {
+                    padding-right: 8px;
+                    spacing: 12px;
+                    Cap {
+                        width: 56px;
+                        text: root.length;
+                        horizontal-alignment: right;
+                        color: root.enabled ? T.soft : T.off;
+                    }
+                    Cap {
+                        width: 100px;
+                        text: root.steps;
+                        horizontal-alignment: right;
+                        color: root.enabled ? T.muted : T.off;
+                    }
+                }
+                if root.enabled && !root.renaming && (root.selected || touch.has-hover || root.asking): HorizontalLayout {
+                    x: parent.width - self.width;
+                    y: 4px;
+                    width: self.preferred-width;
+                    height: 32px;
+                    if !root.asking: IconBtn {
+                        size: 32px;
+                        icon: Icons.steps;
+                        label: "Edit steps";
+                        clicked => { root.edit(); }
+                    }
+                    if !root.asking: IconBtn {
+                        size: 32px;
+                        icon: Icons.rename;
+                        label: "Rename";
+                        clicked => { root.rename(); }
+                    }
+                    if !root.asking: IconBtn {
+                        size: 32px;
+                        icon: Icons.trash;
+                        label: "Delete";
+                        clicked => { root.ask(); }
+                    }
+                    if root.asking: VerticalLayout {
+                        padding: 4px;
+                        LinkBtn {
+                            text: "Delete?";
+                            alarm: true;
+                            // Space twice works like clicking twice
+                            init => { self.focus(); }
+                            clicked => { root.delete(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component MacroList inherits Card {
+    property <bool> idle: Api.mode == Mode.idle;
+    property <int> renaming: -1;
+    property <int> asking: -1;
+
+    function ask(i: int) {
+        root.asking = i;
+        limit.restart();
+    }
+    limit := Timer {
+        interval: 3s;
+        running: root.asking >= 0;
+        triggered => { root.asking = -1; }
+    }
+
+    HorizontalLayout {
+        padding-top: -4px;
+        padding-bottom: -4px;
+        padding-right: -8px;
+        Title { text: "Macros"; horizontal-stretch: 1; }
+        LinkBtn {
+            text: "Import";
+            enabled: root.idle;
+            clicked => { Api.import(); }
+        }
+        LinkBtn {
+            text: "Open folder";
+            clicked => { Api.open-folder(); }
+        }
+    }
+
+    if Api.macros.length == 0: Cap {
+        text: "Your recordings show up here";
+    }
+
+    if Api.macros.length > 0: keys := Focus {
+        height: min(Api.macros.length, 5) * 40px;
+        gap: 4px;
+        enabled: root.idle;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Macros";
+        init => { list.ensure-row-visible(max(0, Api.selected), ScrollBehavior.instant); }
+        key-pressed(e) => {
+            if (e.text == Key.UpArrow && Api.selected > 0) {
+                Api.select(Api.selected - 1);
+                list.ensure-row-visible(Api.selected, ScrollBehavior.instant);
+                return accept;
+            }
+            if (e.text == Key.DownArrow && Api.selected < Api.macros.length - 1) {
+                Api.select(Api.selected + 1);
+                list.ensure-row-visible(Api.selected, ScrollBehavior.instant);
+                return accept;
+            }
+            if (e.text == Key.Delete && Api.selected >= 0 && !e.repeat) {
+                if (root.asking == Api.selected) {
+                    root.asking = -1;
+                    Api.delete(Api.selected);
+                } else {
+                    root.ask(Api.selected);
+                }
+                return accept;
+            }
+            reject
+        }
+        list := ListView {
+            for item[i] in Api.macros: MacroRow {
+                name: item.name;
+                length: item.length;
+                steps: item.steps;
+                selected: i == Api.selected;
+                enabled: root.idle;
+                renaming: i == root.renaming;
+                asking: i == root.asking;
+                pick => {
+                    keys.focus();
+                    Api.select(i);
+                }
+                edit => {
+                    if (i != Api.selected) {
+                        Api.select(i);
+                    }
+                    Memory.row = 0;
+                    Api.view = View.editor;
+                }
+                rename => { root.renaming = i; }
+                renamed(name) => {
+                    // Closing the field ends up here a second time
+                    if (root.renaming == i) {
+                        root.renaming = -1;
+                        keys.focus();
+                        if (name != "" && name != item.name) {
+                            Api.rename(i, name);
+                        }
+                    }
+                }
+                cancel => {
+                    root.renaming = -1;
+                    keys.focus();
+                }
+                ask => { root.ask(i); }
+                delete => {
+                    root.asking = -1;
+                    keys.focus();
+                    Api.delete(i);
+                }
+            }
+        }
+    }
+}
+
+// No card: the macro is what this window is about
+component Clicker inherits VerticalLayout {
+    property <bool> idle: Api.mode == Mode.idle;
+    property <bool> clicking: Api.mode == Mode.clicking;
+    padding-top: 8px;
+    padding-left: 16px;
+    padding-right: 16px;
+    spacing: 12px;
+
+    HorizontalLayout {
+        height: 40px;
+        spacing: 4px;
+        VerticalLayout {
+            spacing: 4px;
+            horizontal-stretch: 1;
+            Title { text: "Auto clicker"; }
+            Cap {
+                text: root.clicking ? Api.count
+                    : Api.picking ? "Click the spot you want"
+                    : "Every " + (Api.click-ms < 1000 ? Api.click-ms + " ms, " : Api.click-ms / 1000 + " s, ") + (Api.click-right ? "right" : "left") + " click " + (Api.click-fixed ? "at " + Api.click-x + ", " + Api.click-y : "at the cursor");
+                color: root.clicking || Api.picking ? T.accent-ink : T.muted;
+            }
+        }
+        if root.clicking: Text {
+            min-width: self.preferred-width;
+            text: Api.time;
+            font-size: 32px;
+            letter-spacing: -0.3px;
+            color: T.text;
+            vertical-alignment: center;
+        }
+        Rectangle { width: 4px; }
+        Btn {
+            text: root.clicking ? "Stop" : "Start";
+            icon: root.clicking ? Icons.stop : Icons.play;
+            alarm: root.clicking;
+            icon-ink: root.clicking ? T.red : T.text;
+            key: Api.hotkeys[3].key;
+            horizontal-stretch: 0;
+            accessible-label: root.clicking ? "Stop clicking" : "Start clicking";
+            enabled: root.idle || root.clicking;
+            clicked => { Api.toggle-clicker(); }
+        }
+        IconBtn {
+            icon: Memory.clicker-open ? Icons.up : Icons.down;
+            label: Memory.clicker-open ? "Hide options" : "Show options";
+            accessible-expandable: true;
+            accessible-expanded: Memory.clicker-open;
+            clicked => { Memory.clicker-open = !Memory.clicker-open; }
+        }
+    }
+
+    if Memory.clicker-open: HorizontalLayout {
+        spacing: 12px;
+        Cap { width: 44px; text: "Every"; color: T.soft; }
+        Stepper {
+            label: "Milliseconds between clicks";
+            low: 1;
+            high: 3600000;
+            step: 10;
+            suffix: "ms";
+            field: 96px;
+            value: Api.click-ms;
+            enabled: root.idle;
+            set(v) => {
+                Api.click-ms = v;
+                Api.options-changed();
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Segmented {
+            label: "Mouse button";
+            options: ["Left", "Right"];
+            value: Api.click-right ? 1 : 0;
+            enabled: root.idle;
+            picked(i) => {
+                Api.click-right = i == 1;
+                Api.options-changed();
+            }
+        }
+    }
+
+    if Memory.clicker-open: HorizontalLayout {
+        spacing: 12px;
+        Cap { width: 44px; text: "Where"; color: T.soft; }
+        Segmented {
+            label: "Where to click";
+            options: ["At cursor", "Fixed spot"];
+            value: Api.click-fixed ? 1 : 0;
+            enabled: root.idle;
+            picked(i) => {
+                Api.click-fixed = i == 1;
+                Api.options-changed();
+            }
+        }
+        if Api.click-fixed: HorizontalLayout {
+            spacing: 4px;
+            horizontal-stretch: 1;
+            NumField {
+                horizontal-stretch: 1;
+                label: "X";
+                prefix: "X";
+                low: -32768;
+                high: 32767;
+                value: Api.click-x;
+                enabled: root.idle;
+                set(v) => {
+                    Api.click-x = v;
+                    Api.options-changed();
+                }
+            }
+            NumField {
+                horizontal-stretch: 1;
+                label: "Y";
+                prefix: "Y";
+                low: -32768;
+                high: 32767;
+                value: Api.click-y;
+                enabled: root.idle;
+                set(v) => {
+                    Api.click-y = v;
+                    Api.options-changed();
+                }
+            }
+            IconBtn {
+                icon: Icons.spot;
+                label: Api.picking ? "Cancel" : "Pick a spot";
+                filled: true;
+                ink: Api.picking ? T.accent-ink : T.text;
+                enabled: root.idle;
+                clicked => { Api.pick-spot(); }
+            }
+        }
+        if !Api.click-fixed: Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+export component Main inherits VerticalLayout {
+    spacing: 12px;
+    RunCard { }
+    MacroList { }
+    Clicker { }
+}

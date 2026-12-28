@@ -1,0 +1,178 @@
+import { T, Icons } from "theme.slint";
+import { Card, Txt, Title, Cap, Btn, IconBtn, Icon, NumField, ListView } from "controls.slint";
+import { Api, Mode, View, StepKind, StepRow } from "api.slint";
+import { Memory } from "main.slint";
+
+component Step inherits Rectangle {
+    in property <StepRow> step;
+    in property <bool> current;
+    in property <bool> enabled;
+    callback pressed(bool, bool);
+    accessible-role: list-item;
+    accessible-label: root.step.title + " " + root.step.detail + ", " + root.step.wait;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.step.selected;
+    accessible-action-default => { root.pressed(false, false); }
+    height: 40px;
+    Rectangle {
+        y: 1px;
+        height: parent.height - 2px;
+        border-radius: 8px;
+        border-width: root.current ? 2px : 0px;
+        border-color: T.accent-ink;
+        background: root.step.selected ? T.raised : touch.has-hover ? T.raised.with-alpha(0.5) : transparent;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.pressed(e.modifiers.shift, e.modifiers.control);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        Icon {
+            source: root.step.kind == StepKind.click ? Icons.click
+                : root.step.kind == StepKind.key ? Icons.key
+                : root.step.kind == StepKind.scroll ? Icons.scroll
+                : root.step.kind == StepKind.camera ? Icons.camera : Icons.move;
+            ink: root.step.selected ? T.text : T.muted;
+        }
+        Txt { width: 152px; text: root.step.title; }
+        Cap { horizontal-stretch: 1; text: root.step.detail; }
+        Cap { text: root.step.wait; color: T.soft; min-width: self.preferred-width; }
+    }
+}
+
+export component Editor inherits Card {
+    property <bool> idle: Api.mode == Mode.idle && Api.adding == 0;
+    // Set by the window, which sees the keys first
+    in property <bool> by-keyboard;
+
+    HorizontalLayout {
+        IconBtn {
+            icon: Icons.back;
+            label: "Back";
+            clicked => { Api.view = View.main; }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            horizontal-stretch: 1;
+            Title { text: Api.macro-name; }
+            Cap {
+                text: Api.selected-rows > 0 ? Api.selected-rows + " selected" : Api.macro-detail;
+            }
+        }
+        IconBtn {
+            icon: Icons.undo;
+            label: "Undo, Ctrl+Z";
+            enabled: root.idle && Api.can-undo;
+            clicked => { Api.undo(); }
+        }
+        IconBtn {
+            icon: Icons.redo;
+            label: "Redo, Ctrl+Y";
+            enabled: root.idle && Api.can-redo;
+            clicked => { Api.redo(); }
+        }
+    }
+
+    if Api.rows.length > 0: VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            Cap { text: "Step"; horizontal-stretch: 1; }
+            Cap { text: "Wait before"; }
+        }
+        list := ListView {
+            height: 400px;
+            accessible-label: "Steps";
+            property <int> at: Memory.row;
+            init => { self.ensure-row-visible(self.at, ScrollBehavior.instant); }
+            changed at => { self.ensure-row-visible(self.at, ScrollBehavior.instant); }
+            for r[i] in Api.rows: Step {
+                step: r;
+                current: root.by-keyboard && i == Memory.row;
+                enabled: root.idle;
+                pressed(shift, ctrl) => {
+                    Memory.row = i;
+                    Api.row-clicked(i, shift, ctrl);
+                }
+            }
+        }
+    }
+    if Api.rows.length == 0: Rectangle {
+        height: 420px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            Txt { text: "No steps"; horizontal-alignment: center; }
+            Cap { text: "Add a click or a key below"; horizontal-alignment: center; }
+        }
+    }
+
+    if Api.adding == 0: HorizontalLayout {
+        spacing: 8px;
+        Cap { text: "Wait"; color: T.soft; min-width: self.preferred-width; }
+        wait := NumField {
+            property <int> ms: 100;
+            width: 96px;
+            label: "Wait before the selected steps, in milliseconds";
+            suffix: "ms";
+            low: 0;
+            high: 3600000;
+            step: 10;
+            value: self.ms;
+            enabled: root.idle && Api.selected-rows > 0;
+            set(v) => { self.ms = v; }
+            accepted => { Api.set-wait(self.ms); }
+        }
+        Btn {
+            text: "Set";
+            accessible-label: "Set wait";
+            enabled: root.idle && Api.selected-rows > 0;
+            clicked => { Api.set-wait(wait.ms); }
+        }
+        IconBtn {
+            icon: Icons.trash;
+            label: "Delete selected steps";
+            filled: true;
+            ink: T.text;
+            enabled: root.idle && Api.selected-rows > 0;
+            clicked => { Api.delete-rows(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Btn {
+            text: "Add click";
+            enabled: root.idle;
+            clicked => { Api.add-click(); }
+        }
+        Btn {
+            text: "Add key";
+            enabled: root.idle;
+            clicked => { Api.add-key(); }
+        }
+    }
+    if Api.adding != 0: HorizontalLayout {
+        spacing: 12px;
+        Txt {
+            horizontal-stretch: 1;
+            text: Api.adding == 1 ? "Click where the new step should click" : "Press the key to add";
+            color: T.accent-ink;
+        }
+        Btn {
+            text: "Cancel";
+            clicked => {
+                if (Api.adding == 1) {
+                    Api.add-click();
+                } else {
+                    Api.add-key();
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,151 @@
+import { T, Icons } from "theme.slint";
+import { Card, Txt, Title, Cap, Btn, LinkBtn, Switch, KeyBtn, TextField, NumField, Segmented } from "controls.slint";
+import { Api, Mode, View } from "api.slint";
+
+export component Settings inherits VerticalLayout {
+    property <bool> idle: Api.mode == Mode.idle;
+    spacing: 12px;
+
+    Card {
+        HorizontalLayout {
+            padding-top: -4px;
+            padding-bottom: -4px;
+            padding-right: -8px;
+            Title { text: "Hotkeys"; horizontal-stretch: 1; }
+            LinkBtn {
+                text: "Reset hotkeys";
+                enabled: root.idle;
+                clicked => { Api.reset-hotkeys(); }
+            }
+        }
+        VerticalLayout {
+            spacing: 8px;
+            for h[i] in Api.hotkeys: HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Txt { text: h.label; }
+                    if h.taken && !h.listening: Cap {
+                        text: "Another program already uses this key";
+                        color: T.red;
+                    }
+                }
+                KeyBtn {
+                    text: h.listening ? "Press a key" : h.key == "" ? "None" : h.key;
+                    label: h.label + ", " + self.text;
+                    listening: h.listening;
+                    taken: h.taken;
+                    enabled: root.idle;
+                    clicked => { Api.change-hotkey(i); }
+                }
+            }
+        }
+    }
+
+    Card {
+        VerticalLayout {
+            padding-top: -8px;
+            padding-bottom: -8px;
+            Switch {
+                wide: true;
+                text: "Shrink to a small strip while running";
+                on: Api.strip-while-running;
+                clicked => {
+                    Api.strip-while-running = !Api.strip-while-running;
+                    Api.settings-changed();
+                }
+            }
+            Switch {
+                wide: true;
+                text: "Stay on top of other windows";
+                on: Api.on-top;
+                clicked => {
+                    Api.on-top = !Api.on-top;
+                    Api.settings-changed();
+                }
+            }
+        }
+    }
+
+    Card {
+        VerticalLayout {
+            spacing: 4px;
+            Title { text: "Discord message"; }
+            Cap { text: "Tells you when a macro finishes or stops by itself"; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            TextField {
+                horizontal-stretch: 1;
+                label: "Discord webhook address";
+                placeholder: "Paste a webhook address";
+                text <=> Api.webhook;
+                done => { Api.settings-changed(); }
+            }
+            Btn {
+                text: "Test";
+                accessible-label: "Send a test message";
+                enabled: Api.webhook != "";
+                clicked => { Api.test-webhook(); }
+            }
+        }
+        VerticalLayout {
+            padding-top: -8px;
+            padding-bottom: -8px;
+            Switch {
+                wide: true;
+                text: "Add a screenshot of the window";
+                enabled: Api.webhook != "";
+                on: Api.webhook-picture;
+                clicked => {
+                    Api.webhook-picture = !Api.webhook-picture;
+                    Api.settings-changed();
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Cap { width: 56px; text: "Updates"; color: T.soft; }
+            Segmented {
+                label: "Updates while a macro plays";
+                options: ["Off", "Every loop", "Minutes"];
+                value: Api.webhook-when;
+                enabled: Api.webhook != "";
+                picked(i) => {
+                    Api.webhook-when = i;
+                    Api.settings-changed();
+                }
+            }
+            if Api.webhook-when == 2: NumField {
+                horizontal-stretch: 1;
+                label: "Minutes between updates";
+                low: 1;
+                high: 1440;
+                value: Api.webhook-minutes;
+                enabled: Api.webhook != "";
+                set(v) => {
+                    Api.webhook-minutes = v;
+                    Api.settings-changed();
+                }
+            }
+            if Api.webhook-when != 2: Rectangle { horizontal-stretch: 1; }
+        }
+        if Api.webhook-state != "": Cap {
+            text: Api.webhook-state;
+            wrap: word-wrap;
+            color: Api.webhook-state == "Sent" ? T.text : Api.webhook-state == "Sending" ? T.muted : T.red;
+            accessible-live-region: polite;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        spacing: 12px;
+        Cap { text: "ReTrack " + Api.version + "  ·  Made with Slint"; horizontal-stretch: 1; }
+        Btn {
+            text: "Done";
+            clicked => { Api.view = View.main; }
+        }
+    }
+}

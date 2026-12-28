@@ -1,0 +1,262 @@
+import "./fonts/Montserrat-Medium.ttf";
+import "./fonts/Montserrat-SemiBold.ttf";
+import { T, Icons } from "theme.slint";
+import { Title, Cap, IconBtn, DragArea } from "controls.slint";
+import { Api, Mode, View, StepKind, MacroItem, StepRow, HotkeyRow } from "api.slint";
+import { Main, Memory } from "main.slint";
+import { Editor } from "editor.slint";
+import { Settings } from "settings.slint";
+import { Strip } from "strip.slint";
+import { Compact } from "compact.slint";
+
+export { Api, Mode, View, StepKind, MacroItem, StepRow, HotkeyRow }
+
+component Notice inherits Rectangle {
+    height: l.preferred-height;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Api.notice-is-error ? T.red.with-alpha(0.4) : T.line;
+    background: T.card;
+    l := HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 4px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            Text {
+                text: Api.notice;
+                font-size: 12px;
+                color: Api.notice-is-error ? T.red : T.text;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                accessible-live-region: Api.notice-is-error ? assertive : polite;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconBtn {
+                size: 32px;
+                icon: Icons.close;
+                label: "Dismiss";
+                clicked => { Api.dismiss-notice(); }
+            }
+        }
+    }
+}
+
+component Full inherits FocusScope {
+    in property <string> state;
+    in property <color> ink;
+    property <bool> steps: Api.view == View.editor && Api.mode == Mode.idle && Api.adding == 0;
+    property <bool> by-keyboard;
+    // A key that is being picked must not do anything else here
+    property <bool> picking-key: Api.adding == 2 || Api.hotkeys[0].listening || Api.hotkeys[1].listening || Api.hotkeys[2].listening || Api.hotkeys[3].listening;
+    property <View> view: Api.view;
+    property <int> adding: Api.adding;
+    width: 520px;
+    height: l.preferred-height;
+    focus-on-tab-navigation: false;
+
+    init => { self.focus(); }
+    changed view => {
+        self.by-keyboard = false;
+        self.focus();
+    }
+
+    // The button that was pressed is gone now, so take the keyboard back
+    changed adding => { self.focus(); }
+
+    function go(row: int, shift: bool) {
+        Memory.row = max(0, min(Api.rows.length - 1, row));
+        self.by-keyboard = true;
+        if (Api.rows.length > 0) {
+            Api.row-clicked(Memory.row, shift, false);
+        }
+    }
+
+    capture-key-pressed(e) => {
+        self.picking-key ? accept : reject
+    }
+    key-pressed(e) => {
+        if (e.text == Key.Escape && Api.view != View.main) {
+            if (Api.adding == 1) {
+                Api.add-click();
+            } else {
+                Api.view = View.main;
+            }
+            return accept;
+        }
+        if (!self.steps) {
+            return reject;
+        }
+        if (e.text == Key.Delete) {
+            if (Api.selected-rows > 0) {
+                Api.delete-rows();
+            }
+            return accept;
+        }
+        if (e.text == Key.UpArrow) {
+            self.go(Memory.row - 1, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.DownArrow) {
+            self.go(Memory.row + 1, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.PageUp) {
+            self.go(Memory.row - 10, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.PageDown) {
+            self.go(Memory.row + 10, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.Home) {
+            self.go(0, e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.End) {
+            self.go(Api.rows.length - 1, e.modifiers.shift);
+            return accept;
+        }
+        reject
+    }
+    KeyBinding {
+        keys: @keys(Control + A);
+        enabled: root.steps;
+        activated => { Api.select-all(); }
+    }
+    KeyBinding {
+        keys: @keys(Control + Z);
+        enabled: root.steps && Api.can-undo;
+        activated => { Api.undo(); }
+    }
+    KeyBinding {
+        keys: @keys(Control + Y);
+        enabled: root.steps && Api.can-redo;
+        activated => { Api.redo(); }
+    }
+
+    l := VerticalLayout {
+        padding: 24px;
+        padding-top: 12px;
+        spacing: 12px;
+        HorizontalLayout {
+            height: 40px;
+            padding-right: -12px;
+            Rectangle {
+                horizontal-stretch: 1;
+                DragArea { }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 12px;
+                    Title {
+                        text: "ReTrack";
+                        font-size: 16px;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        accessible-role: text;
+                        accessible-label: root.state;
+                        Rectangle {
+                            width: 8px;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: root.ink;
+                            }
+                        }
+                        Cap {
+                            text: root.state;
+                            color: root.ink;
+                        }
+                    }
+                }
+            }
+            IconBtn {
+                icon: Icons.shrink;
+                label: "Compact view";
+                clicked => {
+                    Api.view = View.main;
+                    Api.compact = true;
+                    Api.settings-changed();
+                }
+            }
+            IconBtn {
+                icon: Icons.gear;
+                label: "Settings";
+                on: Api.view == View.settings;
+                clicked => { Api.view = Api.view == View.settings ? View.main : View.settings; }
+            }
+            IconBtn {
+                icon: Icons.min;
+                label: "Minimize";
+                clicked => { Api.minimize(); }
+            }
+            IconBtn {
+                icon: Icons.close;
+                label: "Close ReTrack";
+                closes: true;
+                clicked => { Api.close(); }
+            }
+        }
+        if Api.notice != "": Notice { }
+        if Api.view == View.main: Main { }
+        if Api.view == View.editor: Editor { by-keyboard: root.by-keyboard; }
+        if Api.view == View.settings: Settings { }
+    }
+}
+
+export component App inherits Window {
+    property <string> state: Api.mode == Mode.recording ? "Recording"
+        : Api.mode == Mode.playing ? "Playing"
+        : Api.mode == Mode.paused ? "Paused"
+        : Api.mode == Mode.clicking ? "Clicking" : "Ready";
+    property <color> ink: Api.mode == Mode.recording ? T.red
+        : Api.mode == Mode.paused ? T.amber
+        : Api.mode == Mode.idle ? T.muted : T.accent-ink;
+    title: "ReTrack";
+    icon: @image-url("icons/app.svg");
+    no-frame: true;
+    always-on-top: Api.on-top;
+    background: T.bg;
+    default-font-family: "Montserrat";
+    default-font-weight: 500;
+    default-font-size: 14px;
+    // Settings and the editor need the full window
+    property <bool> small: Api.compact && Api.view == View.main && !Api.strip;
+    // The height this view asks for
+    out property <length> fit-height: l.preferred-height;
+    changed fit-height => { Api.resized(); }
+
+    l := VerticalLayout {
+        if Api.strip: Strip {
+            state: root.state;
+            ink: root.ink;
+        }
+        if root.small: VerticalLayout {
+            Compact {
+                state: root.state;
+                ink: root.ink;
+            }
+            if Api.notice != "": HorizontalLayout {
+                padding: 8px;
+                padding-top: 0px;
+                Notice { }
+            }
+        }
+        if !Api.strip && !root.small: Full {
+            state: root.state;
+            ink: root.ink;
+        }
+    }
+    Rectangle {
+        border-width: 1px;
+        border-color: T.line-strong;
+    }
+}

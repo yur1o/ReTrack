@@ -1,0 +1,102 @@
+// Everything the window and the Rust code share.
+export enum Mode { idle, recording, playing, paused, clicking }
+export enum View { main, editor, settings }
+export enum StepKind { move, camera, click, key, scroll }
+
+export struct MacroItem {
+    name: string,
+    length: string,
+    steps: string,
+}
+export struct StepRow { kind: StepKind, title: string, detail: string, wait: string, selected: bool }
+export struct HotkeyRow { label: string, key: string, listening: bool, taken: bool }
+
+export global Api {
+    in property <Mode> mode;
+    in-out property <View> view;
+    in-out property <bool> strip;
+    in-out property <bool> compact;         // small bar with only buttons
+    in property <string> version;
+
+    // One line message. Empty is hidden.
+    in property <string> notice;
+    in property <bool> notice-is-error;
+    callback dismiss-notice();
+
+    // The macro that is open
+    in property <bool> has-macro;
+    in property <string> macro-name;
+    in property <string> macro-detail;      // "2:10, 2,665 steps"
+    in property <string> target-name;       // "Roblox", empty if it does not follow a window
+
+    // While something runs
+    in property <string> time;              // "00:00:12"
+    in property <string> count;             // "Run 3 of 10", "214 steps", "1,204 clicks"
+    in property <float> progress;           // 0 to 1
+
+    // How to play
+    in-out property <int> repeat;           // 0 once, 1 times, 2 minutes, 3 until stopped
+    in-out property <int> repeat-times;
+    in-out property <int> repeat-minutes;
+    in-out property <float> speed;
+    in-out property <bool> follow-window;
+    callback options-changed();
+
+    callback record();                      // starts or stops
+    callback play();                        // starts or stops
+    callback pause();                       // pauses or goes on
+
+    // Macro list
+    in property <[MacroItem]> macros;
+    in property <int> selected: -1;
+    callback select(int);
+    callback rename(int, string);
+    callback delete(int);
+    callback import();
+    callback open-folder();
+
+    // Editor
+    in property <[StepRow]> rows;
+    in property <int> selected-rows;
+    in property <int> adding;               // 0 nothing, 1 waiting for a click, 2 waiting for a key
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    callback row-clicked(int, bool, bool);  // row, shift held, ctrl held
+    callback select-all();
+    callback delete-rows();
+    callback set-wait(int);                 // milliseconds, for the selected rows
+    callback add-click();
+    callback add-key();
+    callback undo();
+    callback redo();
+
+    // Auto clicker
+    in-out property <int> click-ms;
+    in-out property <bool> click-right;
+    in-out property <bool> click-fixed;
+    in-out property <int> click-x;
+    in-out property <int> click-y;
+    in property <bool> picking;
+    callback pick-spot();
+    callback toggle-clicker();
+
+    // Settings
+    in property <[HotkeyRow]> hotkeys;      // record, play, pause, auto clicker
+    callback change-hotkey(int);            // starts or cancels listening
+    callback reset-hotkeys();
+    in-out property <bool> strip-while-running;
+    in-out property <bool> on-top;
+    in-out property <string> webhook;
+    in-out property <bool> webhook-picture;
+    in-out property <int> webhook-when;     // while playing: 0 no messages, 1 every run, 2 minutes
+    in-out property <int> webhook-minutes;
+    in property <string> webhook-state;     // "", "Sent", "Not a Discord webhook address"
+    callback settings-changed();
+    callback test-webhook();
+
+    // Window
+    callback drag();
+    callback resized();
+    callback minimize();
+    callback close();
+}

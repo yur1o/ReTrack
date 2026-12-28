@@ -1,0 +1,686 @@
+import { T, Icons } from "theme.slint";
+import { Api } from "api.slint";
+
+export component Txt inherits Text {
+    min-height: 20px;
+    color: T.text;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Title inherits Txt {
+    font-weight: 600;
+}
+
+export component Cap inherits Text {
+    min-height: 16px;
+    color: T.muted;
+    font-size: 12px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Icon inherits Rectangle {
+    in property <image> source;
+    in property <color> ink: T.soft;
+    width: 16px;
+    min-height: 16px;
+    Image {
+        width: 16px;
+        height: 16px;
+        source: root.source;
+        colorize: root.ink;
+        accessible-role: none;
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <bool> live;
+    in property <color> live-ink: T.accent-ink;
+    background: T.card;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: root.live ? root.live-ink.with-alpha(0.4) : T.line;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        @children
+    }
+}
+
+// Shown only when the keyboard is used
+component Ring inherits Rectangle {
+    in property <bool> on;
+    in property <length> radius: 8px;
+    in property <length> gap: 2px;
+    if root.on: Rectangle {
+        x: -root.gap - 2px;
+        y: -root.gap - 2px;
+        width: root.width + 2 * root.gap + 4px;
+        height: root.height + 2 * root.gap + 4px;
+        border-width: 2px;
+        border-color: T.accent-ink;
+        border-radius: root.radius + root.gap + 2px;
+    }
+}
+
+export component Focus inherits FocusScope {
+    out property <bool> tabbed;
+    in property <length> radius: 8px;
+    in property <length> gap: 2px;
+    focus-gained(reason) => {
+        if (reason != FocusReason.window-activation) {
+            root.tabbed = reason == FocusReason.tab-navigation;
+        }
+    }
+    @children
+    Ring {
+        on: root.has-focus && root.tabbed && root.enabled;
+        radius: root.radius;
+        gap: root.gap;
+    }
+}
+
+component Press inherits Focus {
+    in property <string> label;
+    out property <bool> hover: touch.has-hover && root.enabled;
+    out property <bool> down: touch.pressed && root.enabled;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+    key-pressed(e) => {
+        if (root.enabled && (e.text == " " || e.text == Key.Return)) {
+            if (!e.repeat) {
+                root.clicked();
+            }
+            return accept;
+        }
+        reject
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            // So a number field that was being typed in gets tidied up
+            root.focus();
+            root.clicked();
+        }
+    }
+    @children
+}
+
+// The renderer can't scale, so a pressed face gets 1px smaller instead
+component Face inherits Rectangle {
+    in property <bool> down;
+    in property <brush> fill;
+    in property <color> edge: T.line;
+    property <length> squeeze: root.down ? 1px : 0px;
+    Rectangle {
+        x: root.squeeze;
+        y: root.squeeze;
+        width: root.width - 2 * root.squeeze;
+        height: root.height - 2 * root.squeeze;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.edge;
+        background: root.fill;
+        animate background { duration: T.quick; easing: T.ease; }
+    }
+}
+
+export component Kbd inherits Rectangle {
+    in property <string> text;
+    in property <bool> violet;
+    in property <bool> off;
+    preferred-width: max(20px, t.preferred-width + 12px);
+    min-width: min(self.preferred-width, 96px);
+    min-height: 22px;
+    Rectangle {
+        height: 20px;
+        width: root.width;
+        if !root.off: Rectangle {
+            y: 2px;
+            border-radius: 4px;
+            background: root.violet ? #3d1b87 : T.cap-edge;
+        }
+        if !root.off: Rectangle {
+            border-radius: 4px;
+            background: root.violet ? #5a2bbd : T.cap-face;
+        }
+        if !root.off: Rectangle {
+            x: 3px;
+            y: 0px;
+            width: parent.width - 6px;
+            height: 1px;
+            background: root.violet ? rgba(255, 255, 255, 0.2) : rgba(255, 255, 255, 0.12);
+        }
+        t := Cap {
+            x: 0px;
+            width: root.width;
+            text: root.text;
+            horizontal-alignment: center;
+            color: root.off ? T.off : root.violet ? white : T.soft;
+        }
+    }
+}
+
+export component Btn inherits Press {
+    in property <string> text;
+    in property <image> icon;
+    in property <string> key;
+    in property <bool> primary;
+    in property <bool> alarm;
+    in property <bool> show-icon: true;
+    in property <color> icon-ink: root.ink;
+    property <bool> violet: root.primary && root.enabled;
+    property <color> ink: !root.enabled ? T.off : root.violet ? white : T.text;
+    label: root.text;
+    height: 40px;
+    min-width: l.min-width;
+    preferred-width: l.preferred-width;
+    Face {
+        down: root.down;
+        edge: root.violet ? transparent : root.alarm ? T.red.with-alpha(0.4) : T.line;
+        fill: !root.enabled ? transparent
+            : root.violet ? (root.hover ? T.accent-hover : T.accent)
+            : root.alarm ? (root.hover ? T.red-face-hover : T.red-face)
+            : root.hover ? T.raised-hover : T.raised;
+    }
+    l := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        alignment: center;
+        if root.show-icon && root.icon.width > 0: Icon {
+            source: root.icon;
+            ink: root.enabled ? root.icon-ink : T.off;
+        }
+        t := Txt {
+            min-width: self.preferred-width;
+            text: root.text;
+            color: root.ink;
+            font-weight: root.violet ? 600 : 500;
+        }
+        if root.key != "": Kbd {
+            text: root.key;
+            violet: root.violet;
+            off: !root.enabled;
+        }
+    }
+}
+
+export component IconBtn inherits Press {
+    in property <image> icon;
+    in property <length> size: 40px;
+    in property <bool> filled;
+    in property <bool> primary;
+    // Stop looks like this everywhere
+    in property <bool> alarm;
+    in property <bool> on;
+    in property <bool> closes;
+    in property <bool> tip: true;
+    in property <color> ink: T.soft;
+    property <bool> violet: root.primary && root.enabled;
+    width: root.size;
+    height: root.size;
+    Face {
+        down: root.down;
+        edge: root.alarm ? T.red.with-alpha(0.4) : root.filled && !root.violet ? T.line : transparent;
+        fill: !root.enabled ? transparent
+            : root.violet ? (root.hover ? T.accent-hover : T.accent)
+            : root.alarm ? (root.hover ? T.red-face-hover : T.red-face)
+            : root.closes && root.hover ? #c93c44
+            : root.filled ? (root.hover ? T.raised-hover : T.raised)
+            : root.hover || root.on ? T.raised : transparent;
+    }
+    Icon {
+        source: root.icon;
+        ink: !root.enabled ? T.off : root.alarm ? T.red : root.violet || (root.closes && root.hover) ? white : root.hover || root.on ? T.text : root.ink;
+    }
+    if root.tip: Rectangle {
+        Tooltip {
+            Rectangle {
+                background: T.raised-hover;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: T.line-strong;
+                HorizontalLayout {
+                    padding: 4px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Cap {
+                        text: root.label;
+                        color: T.text;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component LinkBtn inherits Press {
+    in property <string> text;
+    in property <bool> alarm;
+    label: root.text;
+    radius: 4px;
+    height: 24px;
+    min-width: t.preferred-width + 16px;
+    max-width: self.min-width;
+    Rectangle {
+        border-radius: 4px;
+        background: root.alarm ? (root.hover ? T.red-face-hover : T.red-face) : root.hover ? T.raised : transparent;
+        animate background { duration: T.quick; easing: T.ease; }
+    }
+    t := Cap {
+        text: root.text;
+        color: !root.enabled ? T.off : root.alarm ? T.red : root.hover ? T.text : T.soft;
+    }
+}
+
+export component Segmented inherits Focus {
+    in property <[string]> options;
+    in property <int> value;
+    in property <string> label;
+    callback picked(int);
+    height: 40px;
+    min-width: l.min-width;
+    max-width: l.min-width;
+    accessible-role: radio-group;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    key-pressed(e) => {
+        if (root.enabled && (e.text == Key.LeftArrow || e.text == Key.UpArrow)) {
+            if (root.value > 0) {
+                root.picked(root.value - 1);
+            }
+            return accept;
+        }
+        if (root.enabled && (e.text == Key.RightArrow || e.text == Key.DownArrow)) {
+            if (root.value < root.options.length - 1) {
+                root.picked(root.value + 1);
+            }
+            return accept;
+        }
+        reject
+    }
+    Rectangle {
+        background: T.bg;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: T.line-strong;
+    }
+    l := HorizontalLayout {
+        padding: 3px;
+        for o[i] in root.options: Rectangle {
+            property <bool> on: i == root.value;
+            min-width: t.preferred-width + 20px;
+            border-radius: 5px;
+            background: self.on ? T.raised : transparent;
+            accessible-role: radio-button;
+            accessible-label: o;
+            accessible-checked: self.on;
+            accessible-enabled: root.enabled;
+            accessible-action-default => { touch.clicked(); }
+            t := Cap {
+                text: o;
+                color: !root.enabled ? T.off : parent.on || touch.has-hover ? T.text : T.muted;
+            }
+            touch := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.focus();
+                    root.picked(i);
+                }
+            }
+        }
+    }
+}
+
+// Every good number is passed on while typing, always inside low and high. The text is tidied up after.
+export component NumField inherits Rectangle {
+    in property <float> value;
+    in property <float> low;
+    in property <float> high;
+    in property <float> step: 1;
+    // 1 for whole numbers, 100 for two decimals
+    in property <float> precision: 1;
+    in property <string> label;
+    in property <string> prefix;
+    in property <string> suffix;
+    in property <bool> enabled: true;
+    in property <bool> framed: true;
+    callback set(float);
+    callback accepted();
+
+    pure function fix(v: float) -> float {
+        max(root.low, min(root.high, round(v * root.precision) / root.precision))
+    }
+    function typed() {
+        if (input.text.is-float() && root.fix(input.text.to-float()) != root.value) {
+            root.set(root.fix(input.text.to-float()));
+        }
+    }
+    // Speed reads as 1.0 or 1.25
+    function tidy() {
+        input.text = root.precision > 1 && round(root.value * 10) == round(root.value * 100) / 10 ? root.value.to-fixed(1) : root.value;
+    }
+    public function bump(way: int) {
+        root.set(root.fix(way > 0
+            ? (floor(root.value / root.step + 0.001) + 1) * root.step
+            : (ceil(root.value / root.step - 0.001) - 1) * root.step));
+        root.tidy();
+    }
+    init => { root.tidy(); }
+    changed value => {
+        if (!input.has-focus) {
+            root.tidy();
+        }
+    }
+
+    height: 40px;
+    border-radius: 8px;
+    border-width: root.framed ? 1px : 0px;
+    border-color: T.line-strong;
+    background: root.framed ? T.bg : transparent;
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: text;
+        clicked => { input.focus(); }
+    }
+    HorizontalLayout {
+        padding-left: root.framed ? 9px : 0px;
+        padding-right: root.framed ? 9px : 0px;
+        spacing: 4px;
+        alignment: root.framed ? stretch : center;
+        if root.prefix != "": Cap { text: root.prefix; }
+        Rectangle {
+            horizontal-stretch: root.framed ? 1 : 0;
+            min-width: 8px;
+            // The text cursor needs 2px more than the text
+            preferred-width: input.preferred-width + 2px;
+            clip: true;
+            input := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                font-size: 14px;
+                color: root.enabled ? T.text : T.off;
+                selection-background-color: T.accent;
+                selection-foreground-color: white;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                input-type: root.low < 0 || root.precision > 1 ? decimal : number;
+                enabled: root.enabled;
+                accessible-label: root.label;
+                edited => { root.typed(); }
+                accepted => {
+                    root.typed();
+                    root.tidy();
+                    self.select-all();
+                    root.accepted();
+                }
+                changed has-focus => {
+                    if (self.has-focus) {
+                        self.select-all();
+                    } else {
+                        root.tidy();
+                    }
+                }
+                key-pressed(e) => {
+                    if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                        root.bump(e.text == Key.UpArrow ? 1 : -1);
+                        self.select-all();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+        if root.suffix != "": Cap { text: root.suffix; }
+    }
+    Ring { on: input.has-focus; }
+}
+
+export component Stepper inherits Rectangle {
+    in property <float> value;
+    in property <float> low;
+    in property <float> high;
+    in property <float> step: 1;
+    in property <float> precision: 1;
+    in property <string> label;
+    in property <string> suffix;
+    in property <bool> enabled: true;
+    in property <length> field: 48px;
+    callback set(float);
+    height: 40px;
+    background: T.bg;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: T.line-strong;
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        IconBtn {
+            icon: Icons.min;
+            label: "Less";
+            tip: false;
+            accessible-label: root.label + ", less";
+            enabled: root.enabled && root.value > root.low;
+            clicked => { num.bump(-1); }
+        }
+        num := NumField {
+            width: root.field;
+            framed: false;
+            value: root.value;
+            low: root.low;
+            high: root.high;
+            step: root.step;
+            precision: root.precision;
+            label: root.label;
+            suffix: root.suffix;
+            enabled: root.enabled;
+            set(v) => { root.set(v); }
+        }
+        IconBtn {
+            icon: Icons.plus;
+            label: "More";
+            tip: false;
+            accessible-label: root.label + ", more";
+            enabled: root.enabled && root.value < root.high;
+            clicked => { num.bump(1); }
+        }
+    }
+}
+
+// Looks like a key you can press
+export component KeyBtn inherits Press {
+    in property <string> text;
+    in property <bool> listening;
+    in property <bool> taken;
+    property <bool> solid: root.enabled && !root.listening;
+    width: 144px;
+    height: 40px;
+    if root.solid: Rectangle {
+        y: 2px;
+        border-radius: 8px;
+        background: T.cap-edge;
+    }
+    Rectangle {
+        y: root.solid && root.down ? 2px : 0px;
+        height: parent.height;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.listening ? T.accent-ink : root.taken ? T.red.with-alpha(0.4) : T.line;
+        background: !root.solid ? transparent : root.hover ? #393843 : T.cap-face;
+        Txt {
+            x: 8px;
+            width: parent.width - 16px;
+            text: root.text;
+            horizontal-alignment: center;
+            color: !root.enabled ? T.off : root.listening ? T.accent-ink : root.taken ? T.red : T.text;
+        }
+    }
+}
+
+export component TextField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    in property <string> placeholder;
+    // Enter, or left after a change
+    callback done();
+    property <string> before;
+    height: 40px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: T.line-strong;
+    background: T.bg;
+    Rectangle {
+        x: 12px;
+        width: root.width - 24px;
+        clip: true;
+        if root.text == "": Txt {
+            x: 0px;
+            text: root.placeholder;
+            color: T.muted;
+            accessible-role: none;
+        }
+        input := TextInput {
+            property <length> shift;
+            x: min(0px, max(parent.width - self.width, self.shift));
+            width: max(parent.width, self.preferred-width + 2px);
+            height: parent.height;
+            font-size: 14px;
+            color: T.text;
+            selection-background-color: T.accent;
+            selection-foreground-color: white;
+            vertical-alignment: center;
+            accessible-label: root.label;
+            accessible-placeholder-text: root.placeholder;
+            // Long text scrolls so the cursor stays in sight
+            cursor-position-changed(p) => {
+                if (p.x + self.shift < 0px) {
+                    self.shift = -p.x;
+                } else if (p.x + self.shift > parent.width - 2px) {
+                    self.shift = parent.width - 2px - p.x;
+                }
+            }
+            accepted => {
+                root.before = self.text;
+                root.done();
+            }
+            changed has-focus => {
+                if (self.has-focus) {
+                    root.before = self.text;
+                } else if (self.text != root.before) {
+                    root.done();
+                }
+            }
+        }
+    }
+    Ring { on: input.has-focus; }
+}
+
+export component Switch inherits Press {
+    in property <string> text;
+    in property <bool> on;
+    in property <bool> wide;
+    label: root.text;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    height: 40px;
+    min-width: l.min-width;
+    preferred-width: l.preferred-width;
+    l := HorizontalLayout {
+        spacing: 12px;
+        t := Text {
+            min-width: self.preferred-width;
+            horizontal-stretch: root.wide ? 1 : 0;
+            text: root.text;
+            font-size: root.wide ? 14px : 12px;
+            color: !root.enabled ? T.off : root.wide ? T.text : T.soft;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            width: 40px;
+            Rectangle {
+                height: 24px;
+                border-radius: 12px;
+                background: root.on ? (root.enabled ? T.text : T.raised-hover) : T.raised;
+                animate background { duration: T.quick; easing: T.ease; }
+                Rectangle {
+                    x: root.on ? 20px : 4px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    background: !root.enabled ? T.off : root.on ? T.bg : T.soft;
+                    animate x { duration: T.quick; easing: T.ease; }
+                }
+            }
+        }
+    }
+}
+
+// Windows takes over the mouse during the move, so the press must not stay held here
+export component DragArea inherits TouchArea {
+    property <bool> moving;
+    enabled: !self.moving;
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            self.moving = true;
+            Api.drag();
+        } else if (e.kind == PointerEventKind.cancel) {
+            self.moving = false;
+        }
+    }
+}
+
+// Slint only creates the rows you can see in something named ListView
+export component ListView inherits Rectangle {
+    out property <length> visible-width <=> flick.width;
+    out property <length> visible-height <=> flick.height;
+    in-out property <length> content-width <=> flick.content-width;
+    in-out property <length> content-height <=> flick.content-height;
+    in-out property <length> content-x <=> flick.content-x;
+    in-out property <length> content-y <=> flick.content-y;
+    property <length> hidden: max(0px, root.content-height - root.height);
+    public function ensure-row-visible(row: int, behavior: ScrollBehavior) { }
+    accessible-role: list;
+
+    flick := Flickable {
+        mouse-drag-pan-enabled: false;
+        width: root.width;
+        height: root.height;
+        @children
+    }
+
+    if root.hidden > 0px: bar := TouchArea {
+        property <length> grab;
+        x: root.width + 2px;
+        width: 12px;
+        thumb := Rectangle {
+            width: 4px;
+            height: max(32px, root.height * (root.height / root.content-height));
+            y: (root.height - self.height) * (-root.content-y / root.hidden);
+            border-radius: 2px;
+            background: bar.has-hover || bar.pressed ? T.muted : T.raised-hover;
+        }
+        function follow(y: length) {
+            root.content-y = -root.hidden * max(0, min(1, (y - self.grab) / (root.height - thumb.height)));
+        }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                self.grab = self.mouse-y >= thumb.y && self.mouse-y <= thumb.y + thumb.height ? self.mouse-y - thumb.y : thumb.height / 2;
+                self.follow(self.mouse-y);
+            }
+        }
+        moved => { self.follow(self.mouse-y); }
+    }
+}

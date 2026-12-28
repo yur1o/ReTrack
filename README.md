@@ -1,0 +1,41 @@
+# ReTrack
+
+Records what you do with the mouse and keyboard on Windows, and plays it back.
+
+<img src="assets/window.png" width="520" alt="The ReTrack window with a list of macros">
+
+The compact view is a small bar with only the buttons:
+
+<img src="assets/compact.png" width="576" alt="The compact view, ready and while playing">
+
+- Records clicks, keys, scrolling, mouse movement and camera turns in games
+- Follows the window you recorded in when it moves or changes size
+- Repeats once, a number of times, for some minutes, or until you stop it
+- Speed from 0.1x to 10x
+- Editor to change waits, delete steps, and add clicks and keys
+- Auto clicker
+- Optional Discord messages when a macro finishes or stops by itself, after every loop, or every so many minutes, with a screenshot if you want
+
+## Download
+
+1. Download the zip from the [latest release](../../releases/latest) and extract it.
+2. Open `ReTrack.exe`.
+
+## Hotkeys
+
+| Default hotkey | What it does |
+|---|---|
+| F2 | Start or stop recording |
+| F3 | Play or stop |
+| F4 | Pause |
+| F8 | Start or stop the auto clicker |
+
+## Credits
+
+[<img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" height="64" alt="Made with Slint">](https://slint.dev)
+
+Font: [Montserrat](https://github.com/JulietaUla/Montserrat). Some icons are based on [Feather](https://feathericons.com). The licenses of everything inside the program are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+
+## License
+
+[MIT](LICENSE)
