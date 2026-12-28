@@ -34,7 +34,9 @@ The compact view is a small bar with only the buttons:
 
 ## Credits
 
-[![Made with Slint](https://img.shields.io/badge/made%20with-Slint-2379F4)](https://slint.dev) [![Font: Montserrat](https://img.shields.io/badge/font-Montserrat-7440E0)](https://github.com/JulietaUla/Montserrat) [![Icons: Feather](https://img.shields.io/badge/icons-Feather-7440E0)](https://feathericons.com)
+[<img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" height="40" alt="Made with Slint">](https://slint.dev)
+
+[![Font: Montserrat](https://img.shields.io/badge/font-Montserrat-7440E0)](https://github.com/JulietaUla/Montserrat) [![Icons: Feather](https://img.shields.io/badge/icons-Feather-7440E0)](https://feathericons.com)
 
 The licenses of everything inside the program are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 
