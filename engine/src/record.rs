@@ -1,5 +1,8 @@
 use crate::{
-    model::{Action, Button, Hotkey, Key, Macro, OUR_INPUT, Step},
+    edit::GIVE_UP,
+    look::Picture,
+    model::{Action, Button, Hotkey, Key, Look, Macro, OUR_INPUT, Step, Target, Watch},
+    pick::Picked,
     target::win,
 };
 use std::{
@@ -28,10 +31,28 @@ pub struct RecordOptions {
     pub follow_window: bool,
     /// Our own hotkeys, left out of the recording
     pub ignore: Vec<Hotkey>,
+    /// The ones that also work while Shift or Ctrl is held
+    pub with_shift: Vec<Hotkey>,
 }
+
+enum Order {
+    Pause,
+    /// With what the macro has to wait for here
+    Resume(Option<Picked>),
+}
+const ORDER: u32 = WM_APP + 1;
+
+pub const NOTHING: usize = 0;
+/// A click on it now becomes a click on the picture
+pub const CLICK_IT: usize = 1;
+/// That click was seen
+pub const CLICKED: usize = 2;
 
 pub struct Recorder {
     count: Arc<AtomicUsize>,
+    hint: Arc<AtomicUsize>,
+    target: Option<Target>,
+    orders: mpsc::Sender<Order>,
     thread_id: u32,
     thread: Option<JoinHandle<Macro>>,
 }
@@ -40,15 +61,38 @@ impl Recorder {
     pub fn start(options: RecordOptions) -> io::Result<Recorder> {
         let count = Arc::new(AtomicUsize::new(0));
         let (ready, is_ready) = mpsc::channel();
+        let (orders, to_do) = mpsc::channel();
         let counter = count.clone();
+        let hint = Arc::new(AtomicUsize::new(NOTHING));
+        let hints = hint.clone();
         let thread = thread::spawn(move || {
-            record(options, counter, &ready).unwrap_or_else(|error| {
+            record(options, (counter, hints), &ready, to_do).unwrap_or_else(|error| {
                 let _ = ready.send(Err(error));
                 Macro::default()
             })
         });
-        let thread_id = is_ready.recv().map_err(io::Error::other)??;
-        Ok(Recorder { count, thread_id, thread: Some(thread) })
+        let (thread_id, target) = is_ready.recv().map_err(io::Error::other)??;
+        Ok(Recorder { count, hint, target, orders, thread_id, thread: Some(thread) })
+    }
+    /// The window it follows
+    pub fn target(&self) -> Option<&Target> {
+        self.target.as_ref()
+    }
+    /// What the user should know about the picture that was just picked: NOTHING, CLICK_IT or CLICKED
+    pub fn hint(&self) -> usize {
+        self.hint.load(Relaxed)
+    }
+    /// Leaves everything out until resume
+    pub fn pause(&self) {
+        self.order(Order::Pause);
+    }
+    /// Goes on, as if no time has passed
+    pub fn resume(&self, picked: Option<Picked>) {
+        self.order(Order::Resume(picked));
+    }
+    fn order(&self, order: Order) {
+        let _ = self.orders.send(order);
+        unsafe { PostThreadMessageW(self.thread_id, ORDER, 0, 0) };
     }
     /// Steps recorded so far
     pub fn count(&self) -> usize {
@@ -77,13 +121,36 @@ thread_local! {
 
 fn with_log(f: impl FnOnce(&mut Log, u64)) {
     LOG.with_borrow_mut(|log| {
-        if let Some((start, log)) = log {
-            f(log, start.elapsed().as_micros() as u64);
+        if let Some((start, log)) = log
+            && log.paused.is_none()
+        {
+            let t = start.elapsed().as_micros() as u64;
+            f(log, t);
+            if let Some(back) = log.rewind.take() {
+                *start += Duration::from_micros(t.saturating_sub(back));
+            }
         }
     });
 }
 
-fn record(options: RecordOptions, count: Arc<AtomicUsize>, ready: &mpsc::Sender<io::Result<u32>>) -> io::Result<Macro> {
+fn carry_out(order: Order) {
+    LOG.with_borrow_mut(|log| {
+        let Some((start, log)) = log else { return };
+        match order {
+            Order::Pause => log.paused = Some(start.elapsed().as_micros() as u64),
+            Order::Resume(picked) => {
+                if let Some(t) = log.paused.take() {
+                    let t = log.resume(t, picked, win::keys_down());
+                    *start = Instant::now() - Duration::from_micros(t);
+                }
+            }
+        }
+    });
+}
+
+type Ready = mpsc::Sender<io::Result<(u32, Option<Target>)>>;
+
+fn record(options: RecordOptions, (count, hint): (Arc<AtomicUsize>, Arc<AtomicUsize>), ready: &Ready, orders: mpsc::Receiver<Order>) -> io::Result<Macro> {
     let _pixels = win::real_pixels();
     win::top_priority();
     let window = if options.follow_window { win::front_window() } else { None };
@@ -91,6 +158,8 @@ fn record(options: RecordOptions, count: Arc<AtomicUsize>, ready: &mpsc::Sender<
     let window = window.filter(|_| target.is_some());
 
     let mut log = Log::new(options.ignore, count);
+    log.with_shift = options.with_shift;
+    log.hint = hint;
     log.set_origin(window.and_then(win::place));
     LOG.set(Some((Instant::now(), log)));
     let _raw = RawMouse::listen()?;
@@ -99,13 +168,14 @@ fn record(options: RecordOptions, count: Arc<AtomicUsize>, ready: &mpsc::Sender<
     // Input waits for our hooks from here on, so nothing changes between this and the first message
     with_log(|log, _| log.already_down(win::keys_down()));
     unsafe { SetTimer(null_mut(), 0, 100, None) };
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    let _ = ready.send(Ok((unsafe { GetCurrentThreadId() }, target.clone())));
 
     let mut checked = Instant::now();
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         match msg.message {
             WM_INPUT => raw_mouse(msg.lParam),
+            ORDER => orders.try_iter().for_each(carry_out),
             WM_TIMER | WM_APP => {
                 if let Some(place) = window.and_then(win::place) {
                     with_log(|log, _| log.set_origin(Some(place)));
@@ -121,11 +191,12 @@ fn record(options: RecordOptions, count: Arc<AtomicUsize>, ready: &mpsc::Sender<
         }
         unsafe { DispatchMessageW(&msg) };
     }
-    let (start, log) = LOG.take().expect("set above");
-    let end = start.elapsed().as_micros() as u64;
+    let (start, mut log) = LOG.take().expect("set above");
+    let end = log.paused.unwrap_or_else(|| start.elapsed().as_micros() as u64);
+    let pictures = std::mem::take(&mut log.pictures);
     let mut steps = log.finish(end);
     keep_end(&mut steps, end);
-    Ok(Macro { steps, target })
+    Ok(Macro { steps, target, pictures })
 }
 
 /// Raw mouse input, sent to a hidden window until dropped
@@ -192,7 +263,9 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
         let high = (m.mouseData >> 16) as u16;
         let side = if high == 1 { Button::X1 } else { Button::X2 };
         let button = |button, down| {
-            with_log(|log, t| log.button(t, at, button, down));
+            // Our own window can lie over the picture, and a click on it is not one on the picture
+            let ours = down && button == Button::Left && win::is_ours(win::window_at(at.0, at.1));
+            with_log(|log, t| if ours { log.press_on_ours(t, at) } else { log.button(t, at, button, down) });
             if !down {
                 // The window may have been dragged, look where it is now
                 unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0) };
@@ -230,7 +303,7 @@ fn keep_end(steps: &mut Vec<Step>, end: u64) {
     if steps.is_empty() || wait == 0 {
         return;
     }
-    let last = steps.iter().rev().map(|s| s.action).find(|a| matches!(a, Action::Move { .. } | Action::MoveBy { .. }));
+    let last = steps.iter().rev().map(|s| s.action).find(|a| matches!(a, Action::Move { .. } | Action::MoveBy { .. } | Action::Watch(_)));
     let action = last.filter(|a| matches!(a, Action::Move { .. })).unwrap_or(Action::MoveBy { dx: 0, dy: 0 });
     steps.push(Step { wait, action });
 }
@@ -241,9 +314,35 @@ struct Held {
     step: Option<usize>,
 }
 
+struct Fresh {
+    /// Step that waits for it
+    step: usize,
+    picture: usize,
+    /// Left, top, right, bottom
+    area: [i32; 4],
+}
+
+impl Fresh {
+    fn holds(&self, at: (i32, i32), origin: (i32, i32)) -> bool {
+        let (x, y) = (at.0 - origin.0, at.1 - origin.1);
+        (self.area[0]..self.area[2]).contains(&x) && (self.area[1]..self.area[3]).contains(&y)
+    }
+}
+
 /// Turns what the hooks see into steps. No Windows calls, so it can be tested on plain data.
 struct Log {
     ignore: Vec<Hotkey>,
+    with_shift: Vec<Hotkey>,
+    /// When the pause began
+    paused: Option<u64>,
+    pictures: Vec<Arc<Picture>>,
+    /// The picture that was just picked. A click on it now means the macro must click it.
+    fresh: Option<Fresh>,
+    hint: Arc<AtomicUsize>,
+    /// The click on it that is going on, with the step of its press
+    clicking: Option<(Fresh, usize)>,
+    /// Set the clock back to this
+    rewind: Option<u64>,
     /// Microseconds since the start. None was removed again.
     steps: Vec<(u64, Option<Action>)>,
     count: Arc<AtomicUsize>,
@@ -266,6 +365,13 @@ impl Log {
     fn new(ignore: Vec<Hotkey>, count: Arc<AtomicUsize>) -> Log {
         Log {
             ignore,
+            with_shift: vec![],
+            paused: None,
+            pictures: vec![],
+            fresh: None,
+            hint: Arc::default(),
+            clicking: None,
+            rewind: None,
             // shortcut: growing past this copies the list inside a hook (10 ms or so), use chunks if anyone notices
             steps: Vec::with_capacity(1 << 20),
             count,
@@ -281,6 +387,10 @@ impl Log {
     }
 
     fn push(&mut self, t: u64, action: Action) -> usize {
+        if matches!(action, Action::Key { down: true, .. } | Action::Button { down: true, .. } | Action::Wheel { .. }) {
+            self.fresh = None;
+            self.hint.store(NOTHING, Relaxed);
+        }
         self.steps.push((t, Some(action)));
         self.count.fetch_add(1, Relaxed);
         self.steps.len() - 1
@@ -332,10 +442,15 @@ impl Log {
         if held.is_some() {
             return;
         }
-        let is_hotkey = !self.keys.iter().any(|h| matches!(h.key.vk, VK_LWIN | VK_RWIN))
-            && self.ignore.contains(&win::with_modifiers(key.vk, self.keys.iter().map(|h| h.key.vk)));
+        let windows = self.keys.iter().any(|h| matches!(h.key.vk, VK_LWIN | VK_RWIN));
+        let pressed = win::with_modifiers(key.vk, self.keys.iter().map(|h| h.key.vk));
+        let mut is_hotkey = !windows && self.ignore.contains(&pressed);
         if is_hotkey {
             self.drop_modifiers();
+        } else {
+            // Shift and Ctrl are held for the game then, so they stay
+            let more = |k: &Hotkey| pressed == Hotkey { shift: pressed.shift | k.shift, ctrl: pressed.ctrl | k.ctrl, ..*k };
+            is_hotkey = !windows && self.with_shift.iter().any(more);
         }
         // Windows adds a left ctrl with this scan code to AltGr by itself, also when we play AltGr
         let step = if is_hotkey || key.scan == 0x21d { None } else { Some(self.push(t, Action::Key { key, down })) };
@@ -375,10 +490,17 @@ impl Log {
         if down == self.buttons.contains(&button) {
             return;
         }
+        if button == Button::Left && !down && self.clicked_picture(at) {
+            return;
+        }
+        let fresh = self.fresh.take_if(|f| button == Button::Left && down && f.holds(at, self.origin));
         self.moved(t, at);
         let step = self.push(t, Action::Button { button, down });
         if down {
             self.buttons.push(button);
+            if button == Button::Left {
+                self.clicking = fresh.map(|f| (f, step));
+            }
         } else {
             self.buttons.retain(|b| *b != button);
             if button == Button::Right {
@@ -422,6 +544,86 @@ impl Log {
         }
     }
 
+    /// The left button was released. True if that was a click on the picture that was just picked.
+    /// The macro then clicks the picture, so the click on this place goes out again.
+    fn clicked_picture(&mut self, at: (i32, i32)) -> bool {
+        let Some((f, press)) = self.clicking.take() else { return false };
+        if !f.holds(at, self.origin) {
+            return false;
+        }
+        Arc::make_mut(&mut self.pictures[f.picture]).click = true;
+        self.buttons.retain(|b| *b != Button::Left);
+        self.take(press);
+        // The way there is not needed either
+        for i in f.step + 1..self.steps.len() {
+            if matches!(self.steps[i].1, Some(Action::Move { .. })) {
+                self.take(i);
+            }
+        }
+        self.cursor = None;
+        self.hint.store(CLICKED, Relaxed);
+        self.rewind = self.steps.iter().rev().find(|s| s.1.is_some()).map(|s| s.0);
+        true
+    }
+
+    fn press_on_ours(&mut self, t: u64, at: (i32, i32)) {
+        let (fresh, hint) = (self.fresh.take(), self.hint.load(Relaxed));
+        self.button(t, at, Button::Left, true);
+        self.fresh = fresh;
+        self.hint.store(hint, Relaxed);
+    }
+
+    /// Goes on after a pause that began at t. Gives the time it is now for the recording.
+    fn resume(&mut self, mut t: u64, picked: Option<Picked>, down: Vec<u16>) -> u64 {
+        let (mut fresh, any) = (None, picked.is_some());
+        if let Some(picked) = picked {
+            t = self.close_gap(t);
+            let look = match picked {
+                Picked::Color { x, y, rgb } => Look::Color { x, y, rgb },
+                Picked::Picture { x, y, picture } => {
+                    let (width, height) = picture.shot.size();
+                    fresh = Some(Fresh { step: self.steps.len(), picture: self.pictures.len(), area: [x, y, x + width as i32, y + height as i32] });
+                    self.pictures.push(picture.into());
+                    Look::Picture(self.pictures.len() - 1)
+                }
+            };
+            self.push(t, Action::Watch(Watch { look, limit: GIVE_UP, go_on: false }));
+        }
+        // What was let go meanwhile. After the wait, so a macro can hold a key until it sees something.
+        let (still, gone): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.keys).into_iter().partition(|h| down.contains(&h.key.vk));
+        for held in gone.iter().filter(|h| h.step.is_some()) {
+            self.push(t, Action::Key { key: held.key, down: false });
+        }
+        self.already_down(down.into_iter().filter(|vk| !still.iter().any(|h| h.key.vk == *vk)).collect());
+        self.keys.extend(still);
+        for button in std::mem::take(&mut self.buttons) {
+            self.push(t, Action::Button { button, down: false });
+        }
+        (self.cursor, self.captured, self.raw_right, self.right_release) = (None, false, false, None);
+        self.clicking = None;
+        // If it was cancelled, an earlier picture can still be clicked
+        if any {
+            self.hint.store(if fresh.is_some() { CLICK_IT } else { NOTHING }, Relaxed);
+            self.fresh = fresh;
+        }
+        t
+    }
+
+    /// The user waited for something to appear, and from now on the macro does that itself.
+    /// So this keeps at most a second since the last thing that was done, and only the last mouse position.
+    fn close_gap(&mut self, t: u64) -> u64 {
+        let last = self.steps.iter().rposition(|(_, a)| a.is_some_and(|a| !matches!(a, Action::Move { .. })));
+        let t = t.min(last.map_or(0, |i| self.steps[i].0) + 1_000_000);
+        let moves: Vec<usize> = (last.map_or(0, |i| i + 1)..self.steps.len()).filter(|&i| self.steps[i].1.is_some()).collect();
+        if let Some((&end, path)) = moves.split_last() {
+            for &i in path {
+                self.take(i);
+            }
+            self.steps[end].0 = self.steps[end].0.min(t);
+        }
+        t
+    }
+
     fn finish(mut self, t: u64) -> Vec<Step> {
         for held in std::mem::take(&mut self.keys) {
             if held.step.is_some() {
@@ -444,7 +646,7 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::target::win::testing::*;
+    use crate::{screenshot::Screenshot, target::win::testing::*};
 
     const F6: u16 = VK_F6;
     fn log(ignore: &[Hotkey]) -> Log {
@@ -482,7 +684,7 @@ mod tests {
         use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
         let _pixels = win::real_pixels();
         let per_micro = cycles_per_micro();
-        let start = || Recorder::start(RecordOptions { follow_window: false, ignore: vec![] }).unwrap();
+        let start = || Recorder::start(RecordOptions { follow_window: false, ignore: vec![], with_shift: vec![] }).unwrap();
 
         let r = start();
         let thread = r.thread.as_ref().unwrap().as_raw_handle();
@@ -548,7 +750,7 @@ mod tests {
             win::to_front(hwnd)
         }));
         assert_eq!(crate::target::front(), None);
-        let r = Recorder::start(RecordOptions { follow_window: true, ignore: vec![] }).unwrap();
+        let r = Recorder::start(RecordOptions { follow_window: true, ignore: vec![], with_shift: vec![] }).unwrap();
         let target = r.stop().target;
         win::to_front(before);
         println!("{target:?}");
@@ -630,6 +832,108 @@ mod tests {
         l.key(30, k(F6), false);
         l.key(40, k(VK_LSHIFT), false);
         assert_eq!(done(l, 50).len(), 4);
+    }
+
+    #[test]
+    fn stops_while_sprinting_and_keeps_the_shift() {
+        let mut l = log(&[hotkey(F6, false, false)]);
+        l.with_shift = vec![hotkey(F6, false, false)];
+        l.key(10, k(65), true);
+        l.key(20, k(VK_LSHIFT), true);
+        l.key(90, k(F6), true);
+        let (all, end) = (done(l, 100), [press(65), press(VK_LSHIFT)]);
+        assert_eq!(all[..2], [(10, end[0]), (20, end[1])]);
+        assert_eq!(all.len(), 4, "only the two releases follow: {all:?}");
+    }
+
+    #[test]
+    fn a_wait_replaces_the_time_the_user_waited() {
+        let color = || Some(Picked::Color { x: 5, y: 6, rgb: [1, 2, 3] });
+        let watch = Action::Watch(Watch { look: Look::Color { x: 5, y: 6, rgb: [1, 2, 3] }, limit: GIVE_UP, go_on: false });
+        let second = 1_000_000;
+        let mut l = log(&[]);
+        l.key(100, k(65), true);
+        l.key(200, k(65), false);
+        l.moved(300, (1, 1));
+        l.moved(9 * second, (8, 8));
+        let t = l.resume(10 * second, color(), vec![]);
+        assert_eq!(t, second + 200);
+        l.moved(t + 50, (8, 8));
+        let to = Action::Move { x: 8, y: 8 };
+        assert_eq!(done(l, t + 60), [(100, press(65)), (200, lift(65)), (t, to), (t, watch), (t + 50, to)]);
+
+        // W is held until it is seen, S still is afterwards, and the mouse button is let go
+        let (w, s) = (b'W' as u16, b'S' as u16);
+        let mut l = log(&[]);
+        l.key(10, k(w), true);
+        l.key(20, k(s), true);
+        l.button(30, (1, 1), Button::Right, true);
+        assert_eq!(l.resume(500, color(), vec![s, 7]), 500);
+        l.key(600, k(s), false);
+        l.key(610, k(7), false);
+        l.button(620, (1, 1), Button::Right, false);
+        let right = |down| Action::Button { button: Button::Right, down };
+        let want = [(10, press(w)), (20, press(s)), (30, Action::Move { x: 1, y: 1 }), (30, right(true)), (500, watch), (500, lift(w)), (500, right(false)), (600, lift(s))];
+        assert_eq!(done(l, 700), want);
+
+        // Cancelled: nothing is left out
+        let mut l = log(&[]);
+        l.moved(300, (1, 1));
+        l.moved(400, (2, 2));
+        assert_eq!(l.resume(9 * second, None, vec![]), 9 * second);
+        assert_eq!(done(l, 9 * second).len(), 2);
+    }
+
+    #[test]
+    fn a_click_on_the_new_picture_becomes_a_click_on_the_picture() {
+        let picture = || Picture::from(Screenshot::new(20, 10, vec![9; 600]));
+        let start = |l: &mut Log| {
+            l.set_origin(Some(win::Place { x: 1000, y: 500, width: 300, height: 300 }));
+            l.key(10, k(49), true);
+            l.key(20, k(49), false);
+            assert_eq!(l.resume(900, Some(Picked::Picture { x: 100, y: 50, picture: picture() }), vec![]), 900);
+            l.moved(1000, (1050, 520));
+        };
+        let watch = Action::Watch(Watch { look: Look::Picture(0), limit: GIVE_UP, go_on: false });
+        let mut l = log(&[]);
+        start(&mut l);
+        l.button(2000, (1110, 555), Button::Left, true);
+        l.moved(2050, (1111, 555));
+        l.button(2100, (1111, 555), Button::Left, false);
+        assert_eq!(l.rewind, Some(900));
+        assert!(l.pictures[0].click && l.hint.load(Relaxed) == CLICKED);
+        // Only the first click counts, a second one is a normal click
+        l.button(950, (1110, 555), Button::Left, true);
+        l.button(960, (1110, 555), Button::Left, false);
+        let left = |down| Action::Button { button: Button::Left, down };
+        assert_eq!(done(l, 970), [(10, press(49)), (20, lift(49)), (900, watch), (950, Action::Move { x: 110, y: 55 }), (950, left(true)), (960, left(false))]);
+
+        // A press on our own window does not count, and cancelling a second pick keeps the first one
+        let mut l = log(&[]);
+        start(&mut l);
+        l.press_on_ours(1500, (1110, 555));
+        l.button(1600, (1110, 555), Button::Left, false);
+        assert_eq!(l.resume(1700, None, vec![]), 1700);
+        assert_eq!((l.pictures[0].click, l.hint.load(Relaxed)), (false, CLICK_IT));
+        // Dragged away from it, so it was no click
+        l.button(2000, (1110, 555), Button::Left, true);
+        l.button(2100, (1190, 555), Button::Left, false);
+        assert!(!l.pictures[0].click && l.rewind.is_none());
+        assert_eq!(done(l, 2200).iter().filter(|s| matches!(s.1, Action::Button { .. })).count(), 4);
+
+        // Next to it, or after another key, it stays a click on that place
+        for key_first in [false, true] {
+            let mut l = log(&[]);
+            start(&mut l);
+            if key_first {
+                l.key(1500, k(65), true);
+            }
+            let x = if key_first { 1110 } else { 1120 };
+            l.button(2000, (x, 555), Button::Left, true);
+            l.button(2100, (x, 555), Button::Left, false);
+            assert!(!l.pictures[0].click && l.rewind.is_none() && l.hint.load(Relaxed) == NOTHING);
+            assert!(done(l, 2200).iter().any(|s| s.1 == left(true)));
+        }
     }
 
     #[test]

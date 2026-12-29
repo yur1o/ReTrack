@@ -1,6 +1,8 @@
 use crate::{
-    model::{Action, Button, Macro},
-    target::win,
+    look::{Finder, same_color},
+    model::{Action, Button, Look, Macro, Watch},
+    screenshot,
+    target::{recorded_at, win},
 };
 use std::{
     sync::{
@@ -26,6 +28,8 @@ pub enum End {
     WindowMissing,
     /// Windows refused the input, for example because the game runs as administrator
     Blocked,
+    /// What a step waited for did not show up in time
+    NotSeen,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -36,10 +40,14 @@ pub struct Progress {
     pub position: f32,
     /// Time played, without pauses
     pub elapsed: Duration,
+    /// Waits for something on the screen
+    pub waiting: bool,
 }
 
 /// How often to look where the window is
 const LOOK: Duration = Duration::from_millis(100);
+/// Shortest time between two looks at the screen
+const GLANCE: Duration = Duration::from_millis(50);
 /// Further behind than this means the PC slept or froze
 const STALL: Duration = Duration::from_millis(250);
 
@@ -63,6 +71,8 @@ struct Clock {
     /// When the current run began
     run: Duration,
     loops: u32,
+    /// Since when it waits for something on the screen
+    waiting: Option<Duration>,
 }
 
 impl Clock {
@@ -89,7 +99,7 @@ impl Player {
             paused: AtomicBool::new(false),
             wake: win::Event::new(false),
             idle: win::Event::new(true),
-            clock: Mutex::new(Clock { start: now, frozen: Some(now), run: Duration::ZERO, loops: 0 }),
+            clock: Mutex::new(Clock { start: now, frozen: Some(now), run: Duration::ZERO, loops: 0, waiting: None }),
             length: scale(m.duration(), speed),
         });
         let player = Player(shared.clone());
@@ -106,6 +116,7 @@ impl Player {
                 window: None,
                 held: Vec::new(),
                 cursor: None,
+                pictures: m.pictures.iter().map(|p| Finder::with_sizes(p)).collect(),
             };
             let end = run.play(o.repeat).err().unwrap_or(End::Finished);
             run.release();
@@ -140,9 +151,9 @@ impl Shared {
     fn progress(&self) -> Progress {
         let clock = self.clock.lock().unwrap();
         let elapsed = clock.played();
-        let run = elapsed.saturating_sub(clock.run).as_secs_f32();
+        let run = clock.waiting.unwrap_or(elapsed).saturating_sub(clock.run).as_secs_f32();
         let position = (run / self.length.as_secs_f32().max(1e-6)).min(1.0);
-        Progress { loops: clock.loops, position, elapsed }
+        Progress { loops: clock.loops, position, elapsed, waiting: clock.waiting.is_some() }
     }
 }
 
@@ -202,6 +213,8 @@ struct Run<'a> {
     held: Vec<Action>,
     /// Last Move, to put the cursor back after a pause
     cursor: Option<Action>,
+    /// None for a plain one, which cannot be found
+    pictures: Vec<Option<Finder>>,
 }
 
 impl Run<'_> {
@@ -227,12 +240,97 @@ impl Run<'_> {
             for step in &self.m.steps {
                 waited += step.wait;
                 self.wait_until(start + scale(waited, self.speed))?;
-                self.act(step.action)?;
+                match step.action {
+                    // Everything after it happens that much later
+                    Action::Watch(w) => start += self.watch(w)?,
+                    action => self.act(action)?,
+                }
             }
             self.release();
             self.shared.clock.lock().unwrap().loops += 1;
         }
         Ok(())
+    }
+
+    /// Stands still until it is on the screen. Gives the time that took.
+    fn watch(&mut self, w: Watch) -> Result<Duration, End> {
+        let now = |s: &Shared| s.clock.lock().unwrap().played();
+        let began = now(self.shared);
+        self.shared.clock.lock().unwrap().waiting = Some(began);
+        win::normal_priority();
+        let limit = Duration::from_secs(w.limit as u64);
+        let result = loop {
+            let look = Instant::now();
+            if let Some(at) = self.sees(w.look) {
+                break if self.clicks(w.look) { self.click(at) } else { Ok(()) };
+            }
+            let left = limit.saturating_sub(now(self.shared).saturating_sub(began));
+            if left.is_zero() {
+                break if w.go_on { Ok(()) } else { Err(End::NotSeen) };
+            }
+            // A big screen takes long to search, so rest longer to stay light
+            let rest = (look.elapsed() * 2).max(GLANCE).min(left);
+            if let Err(end) = self.wait_until(now(self.shared) + rest) {
+                break Err(end);
+            }
+        };
+        win::top_priority();
+        let mut clock = self.shared.clock.lock().unwrap();
+        clock.waiting = None;
+        let took = clock.played().saturating_sub(began);
+        clock.run += took;
+        result.map(|()| took)
+    }
+
+    fn clicks(&self, look: Look) -> bool {
+        matches!(look, Look::Picture(i) if self.m.pictures.get(i).is_some_and(|p| p.click))
+    }
+
+    /// Clicks this place on the screen
+    fn click(&mut self, (x, y): (i32, i32)) -> Result<(), End> {
+        let wait = |run: &mut Self, ms| {
+            let due = run.shared.clock.lock().unwrap().played() + Duration::from_millis(ms);
+            run.wait_until(due)
+        };
+        // As recorded, so after a pause the mouse goes back there
+        let (x, y) = match (&self.window, &self.m.target) {
+            (Some(window), Some(target)) => recorded_at(target, window.place, x, y),
+            _ => (x, y),
+        };
+        // Roblox often ignores a click if the mouse jumped there and did not move again, so it lands next to it first
+        self.act(Action::Move { x: x - 2, y: y - 2 })?;
+        wait(self, 30)?;
+        self.act(Action::Move { x, y })?;
+        wait(self, 70)?;
+        self.act(Action::Button { button: Button::Left, down: true })?;
+        wait(self, 50)?;
+        self.act(Action::Button { button: Button::Left, down: false })
+    }
+
+    /// Where on the screen it is
+    fn sees(&self, look: Look) -> Option<(i32, i32)> {
+        match look {
+            Look::Color { x, y, rgb } => {
+                let (x, y) = self.on_screen(x, y);
+                screenshot::copy(win::Place { x, y, width: 1, height: 1 }).is_ok_and(|s| same_color(s.rgb(0, 0), rgb)).then_some((x, y))
+            }
+            // shortcut: only up to about 12% smaller or larger, add sizes in look.rs if games need more
+            Look::Picture(i) => {
+                let place = self.window.as_ref().map_or_else(win::screen, |w| w.place);
+                let Some(Some(finder)) = self.pictures.get(i) else { return None };
+                let stop = &self.shared.stop;
+                let (x, y) = finder.spot(&screenshot::copy(place).ok()?, || stop.load(SeqCst))?;
+                Some((place.x + x as i32, place.y + y as i32))
+            }
+        }
+    }
+
+    /// Recorded position to where that is now
+    fn on_screen(&self, x: i32, y: i32) -> (i32, i32) {
+        match (&self.window, &self.m.target) {
+            (Some(window), Some(target)) => to_screen(x, y, (target.width, target.height), window.place),
+            _ => (x, y),
+        }
     }
 
     fn wait_until(&mut self, due: Duration) -> Result<(), End> {
@@ -293,6 +391,9 @@ impl Run<'_> {
                 return Err(End::WindowMissing);
             }
             if win::to_front(hwnd) {
+                if self.window.is_none() {
+                    win::restore_size(hwnd, target.width, target.height);
+                }
                 let place = win::place(hwnd).ok_or(End::WindowMissing)?;
                 self.window = Some(Window { hwnd, place, looked: Some(Instant::now()) });
                 return Ok(());
@@ -326,10 +427,8 @@ impl Run<'_> {
         match action {
             Action::Move { x, y } => {
                 self.cursor = Some(action);
-                if let (Some(window), Some(target)) = (&self.window, &self.m.target) {
-                    let (x, y) = to_screen(x, y, (target.width, target.height), window.place);
-                    on_screen = Action::Move { x, y };
-                }
+                let (x, y) = self.on_screen(x, y);
+                on_screen = Action::Move { x, y };
             }
             // With the cursor locked by the game there is no position to go back to
             Action::MoveBy { .. } if !self.held.contains(&Action::Button { button: Button::Right, down: true }) => {
@@ -377,7 +476,7 @@ mod tests {
         Duration::from_millis(n)
     }
     fn steps(list: &[(u64, Action)]) -> Arc<Macro> {
-        Arc::new(Macro { steps: list.iter().map(|&(wait, action)| Step { wait, action }).collect(), target: None })
+        Arc::new(Macro { steps: list.iter().map(|&(wait, action)| Step { wait, action }).collect(), ..Default::default() })
     }
     fn options(repeat: Repeat) -> PlayOptions {
         PlayOptions { repeat, speed: 1.0 }
@@ -433,7 +532,7 @@ mod tests {
             n += 1;
         }
         let per_micro = cycles_per_micro();
-        let watch = Watch::start();
+        let watch = KeyWatch::start();
         let (send, end) = mpsc::channel();
         let player = Player::start(steps(&list), options(Repeat::Once), move |e, p| {
             send.send((e, p, cycles(unsafe { GetCurrentThread() }))).unwrap();
@@ -461,7 +560,7 @@ mod tests {
     #[ignore]
     fn stop_interrupts_a_long_wait_and_releases() {
         for paused in [false, true] {
-            let watch = Watch::start();
+            let watch = KeyWatch::start();
             let (player, end) = play(steps(&[(0, key(F13, true)), (60_000_000, key(F13, false))]), options(Repeat::Forever));
             thread::sleep(ms(100));
             player.set_paused(paused);
@@ -491,7 +590,7 @@ mod tests {
     #[test]
     #[ignore]
     fn pause_lets_go_and_presses_again() {
-        let watch = Watch::start();
+        let watch = KeyWatch::start();
         let (player, end) = play(steps(&[(0, key(F13, true)), (300_000, key(F13, false))]), options(Repeat::Once));
         thread::sleep(ms(100));
         player.set_paused(true);
@@ -533,6 +632,79 @@ mod tests {
         assert!((50..60).contains(&progress.elapsed.as_millis()), "{progress:?}");
     }
 
+    fn watch(look: Look, limit: u32, go_on: bool) -> Action {
+        Action::Watch(Watch { look, limit, go_on })
+    }
+
+    #[test]
+    fn gives_up_and_stops_while_waiting() {
+        // There is no picture 0, so it never shows up
+        let never = |go_on| steps(&[(0, watch(Look::Picture(0), 1, go_on)), (100_000, Action::MoveBy { dx: 0, dy: 0 })]);
+        let (player, end) = play(never(false), options(Repeat::Once));
+        thread::sleep(ms(300));
+        let p = player.progress();
+        assert!(p.waiting && p.position < 0.01, "{p:?}");
+        let (how, p) = end.recv_timeout(ms(3000)).unwrap();
+        assert_eq!((how, p.waiting), (End::NotSeen, false));
+        assert!((1000..1400).contains(&p.elapsed.as_millis()), "{p:?}");
+
+        let (_player, end) = play(never(true), options(Repeat::Times(2)));
+        let (how, p) = end.recv_timeout(ms(5000)).unwrap();
+        assert_eq!((how, p.loops, p.position), (End::Finished, 2, 1.0));
+        assert!((2200..2900).contains(&p.elapsed.as_millis()), "{p:?}");
+
+        let (player, end) = play(steps(&[(0, watch(Look::Picture(0), 3600, false))]), options(Repeat::Forever));
+        thread::sleep(ms(100));
+        let before = Instant::now();
+        player.stop();
+        assert!(before.elapsed() < ms(300));
+        assert_eq!(end.recv_timeout(ms(500)).unwrap().0, End::Stopped);
+        let (_player, end) = play(steps(&[(0, watch(Look::Picture(0), 3600, false))]), options(Repeat::For(ms(200))));
+        assert_eq!(end.recv_timeout(ms(1500)).unwrap().0, End::Finished);
+    }
+
+    /// Shows a small window for a moment, first to take its picture and then to be seen
+    #[test]
+    #[ignore]
+    fn sees_a_color_and_a_picture_appear() {
+        let _pixels = win::real_pixels();
+        let front = unsafe { GetForegroundWindow() };
+        let open = || {
+            let w = TestWindow::open(false);
+            thread::sleep(ms(400));
+            let mut r = windows_sys::Win32::Foundation::RECT::default();
+            unsafe { GetWindowRect(w.hwnd as HWND, &mut r) };
+            // The whole window, because the title makes it unlike anything else
+            let shot = screenshot::copy(win::Place { x: r.left + 8, y: r.top, width: r.right - r.left - 16, height: r.bottom - r.top - 8 });
+            (w, r, shot.unwrap())
+        };
+        // Only the first window of a program opens in front, and its title looks different
+        drop(open());
+        let (window, r, shot) = open();
+        let (x, y) = (r.left + 100, r.top + 80);
+        let color = Look::Color { x, y, rgb: shot.rgb(92, 80) };
+        drop(window);
+        thread::sleep(ms(400));
+        let behind = screenshot::copy(win::Place { x, y, width: 1, height: 1 }).unwrap().rgb(0, 0);
+        for look in [color, Look::Picture(0)] {
+            if look == color && same_color(behind, shot.rgb(92, 80)) {
+                println!("skipped the color, it was already there");
+                continue;
+            }
+            let m = Macro { pictures: vec![Arc::new(shot.clone().into())], ..Macro::clone(&steps(&[(0, watch(look, 10, false))])) };
+            let (player, end) = play(Arc::new(m), options(Repeat::Once));
+            thread::sleep(ms(1000));
+            assert!(player.progress().waiting, "{look:?} was seen too early");
+            let began = Instant::now();
+            let (window, ..) = open();
+            assert_eq!(end.recv_timeout(ms(5000)).unwrap().0, End::Finished, "{look:?}");
+            println!("{look:?} seen {:?} after it opened", began.elapsed());
+            drop(window);
+            thread::sleep(ms(400));
+        }
+        win::to_front(front);
+    }
+
     /// Someone may touch the mouse meanwhile, so a wrong pixel gets a few more tries
     #[test]
     #[ignore]
@@ -543,6 +715,8 @@ mod tests {
             let to = (home.0 + dx, home.1 + dy);
             let landed = (0..5).any(|_| {
                 win::send(&[win::input(Action::Move { x: to.0, y: to.1 })]);
+                // Windows can take a moment to move the cursor
+                thread::sleep(ms(30));
                 win::cursor() == to
             });
             assert!(landed, "wanted {to:?}, got {:?}", win::cursor());
@@ -572,10 +746,40 @@ mod tests {
         let first = win::cursor();
         shift(3, 2);
         assert_eq!(end.recv_timeout(ms(1500)).unwrap().0, End::Finished);
+        // Windows can take a moment to move the cursor
+        thread::sleep(ms(30));
         let second = win::cursor();
         win::send(&[win::input(Action::Move { x: home.0, y: home.1 })]);
         win::to_front(front);
         assert_eq!((first, second), (home, (home.0 + 3, home.1 + 2)));
+    }
+
+    /// Shows a small window for a moment, normal and maximized
+    #[test]
+    #[ignore]
+    fn gives_the_window_its_size_back() {
+        let _pixels = win::real_pixels();
+        let front = unsafe { GetForegroundWindow() };
+        let window = TestWindow::open(false);
+        let hwnd = window.hwnd as HWND;
+        let target = win::describe(hwnd).unwrap();
+        for (target, show) in [
+            (crate::model::Target { width: 420, height: 230, ..target.clone() }, SW_RESTORE),
+            (target.clone(), SW_MAXIMIZE),
+            // Too large for any monitor, so it stays as it is
+            (crate::model::Target { width: 90_000, ..target.clone() }, SW_RESTORE),
+        ] {
+            unsafe { ShowWindow(hwnd, show) };
+            thread::sleep(ms(300));
+            let before = win::place(hwnd).unwrap();
+            let m = Macro { target: Some(target.clone()), ..Macro::clone(&steps(&[(1000, key(F13, false))])) };
+            let (_p, end) = play(Arc::new(m), options(Repeat::Once));
+            assert_eq!(end.recv_timeout(ms(4000)).unwrap().0, End::Finished);
+            let p = win::place(hwnd).unwrap();
+            let want = if target.width == 90_000 { (before.width, before.height) } else { (target.width, target.height) };
+            assert_eq!((p.width, p.height), want);
+        }
+        win::to_front(front);
     }
 
     /// Shows a small window for about a second
@@ -590,7 +794,7 @@ mod tests {
         let target = win::describe(hwnd).unwrap();
         assert_eq!(target.title, "ReTrack test");
         let place = win::place(hwnd).unwrap();
-        assert_eq!(target::origin(&target), Some((place.x, place.y)));
+        assert_eq!(target::recorded(&target, place.x + 3, place.y + 4), Some((3, 4)));
 
         // Turning the camera: movement must arrive as recorded, even with pointer acceleration on
         let turns = [(1, 0), (7, -3), (-20, 11), (13, -9), (-1, 1)];

@@ -5,6 +5,7 @@ import { Title, Cap, IconBtn, DragArea } from "controls.slint";
 import { Api, Mode, View, StepKind, MacroItem, StepRow, HotkeyRow } from "api.slint";
 import { Main, Memory } from "main.slint";
 import { Editor } from "editor.slint";
+import { PictureEditor } from "picture.slint";
 import { Settings } from "settings.slint";
 import { Strip } from "strip.slint";
 import { Compact } from "compact.slint";
@@ -54,7 +55,7 @@ component Full inherits FocusScope {
     property <bool> steps: Api.view == View.editor && Api.mode == Mode.idle && Api.adding == 0;
     property <bool> by-keyboard;
     // A key that is being picked must not do anything else here
-    property <bool> picking-key: Api.adding == 2 || Api.hotkeys[0].listening || Api.hotkeys[1].listening || Api.hotkeys[2].listening || Api.hotkeys[3].listening;
+    property <bool> picking-key: Api.adding == 2 || Api.hotkeys[0].listening || Api.hotkeys[1].listening || Api.hotkeys[2].listening || Api.hotkeys[3].listening || Api.hotkeys[4].listening;
     property <View> view: Api.view;
     property <int> adding: Api.adding;
     width: 520px;
@@ -66,6 +67,10 @@ component Full inherits FocusScope {
         self.by-keyboard = false;
         self.focus();
     }
+
+    // Another line was clicked, so a number field must not keep the old line's number
+    property <int> line: Memory.row;
+    changed line => { self.focus(); }
 
     // The button that was pressed is gone now, so take the keyboard back
     changed adding => { self.focus(); }
@@ -82,10 +87,21 @@ component Full inherits FocusScope {
         self.picking-key ? accept : reject
     }
     key-pressed(e) => {
+        if (Api.view == View.picture) {
+            if (e.text == Key.Escape) {
+                Api.cut-cancel();
+                return accept;
+            }
+            if (e.text == Key.Return) {
+                Api.cut-done();
+                return accept;
+            }
+            return reject;
+        }
         if (e.text == Key.Escape && Api.view != View.main) {
             if (Api.adding == 1) {
                 Api.add-click();
-            } else {
+            } else if (Api.adding < 3) {
                 Api.view = View.main;
             }
             return accept;
@@ -132,8 +148,14 @@ component Full inherits FocusScope {
     }
     KeyBinding {
         keys: @keys(Control + Z);
-        enabled: root.steps && Api.can-undo;
-        activated => { Api.undo(); }
+        enabled: Api.view == View.picture ? Api.cut-can-undo : root.steps && Api.can-undo;
+        activated => {
+            if (Api.view == View.picture) {
+                Api.cut-undo();
+            } else {
+                Api.undo();
+            }
+        }
     }
     KeyBinding {
         keys: @keys(Control + Y);
@@ -181,6 +203,7 @@ component Full inherits FocusScope {
             IconBtn {
                 icon: Icons.shrink;
                 label: "Compact view";
+                enabled: Api.view != View.picture;
                 clicked => {
                     Api.view = View.main;
                     Api.compact = true;
@@ -190,6 +213,7 @@ component Full inherits FocusScope {
             IconBtn {
                 icon: Icons.gear;
                 label: "Settings";
+                enabled: Api.view != View.picture;
                 on: Api.view == View.settings;
                 clicked => { Api.view = Api.view == View.settings ? View.main : View.settings; }
             }
@@ -209,6 +233,7 @@ component Full inherits FocusScope {
         if Api.view == View.main: Main { }
         if Api.view == View.editor: Editor { by-keyboard: root.by-keyboard; }
         if Api.view == View.settings: Settings { }
+        if Api.view == View.picture: PictureEditor { }
     }
 }
 
@@ -223,7 +248,8 @@ export component App inherits Window {
     title: "ReTrack";
     icon: @image-url("icons/app.svg");
     no-frame: true;
-    always-on-top: Api.on-top;
+    // The picture has to be finished first, so it must not hide behind a game
+    always-on-top: Api.on-top || Api.view == View.picture;
     background: T.bg;
     default-font-family: "Montserrat";
     default-font-weight: 500;

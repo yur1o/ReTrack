@@ -1,6 +1,6 @@
-//! A picture of one window, for the Discord message.
-use crate::{model::Target, target::win};
-use std::{io, ptr::null_mut};
+//! Pictures of the screen, for the Discord message and for steps that wait for something.
+use crate::{model::Target, target::win::{self, Place}};
+use std::{io, ptr::null_mut, sync::Mutex};
 use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 #[link(name = "dwmapi", kind = "raw-dylib")]
@@ -11,6 +11,7 @@ unsafe extern "system" {
 /// Discord takes files up to 10 MB
 const LIMIT: usize = 9_500_000;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screenshot {
     width: u32,
     height: u32,
@@ -27,18 +28,39 @@ pub fn take(target: Option<&Target>, ours: isize) -> io::Result<Screenshot> {
         None => win::front_window(),
     };
     let place = window.and_then(win::place).ok_or_else(|| io::Error::other("the window is not open"))?;
+    without_ours(place, ours)
+}
+
+/// This part of the screen without our own window
+pub(crate) fn without_ours(place: Place, ours: HWND) -> io::Result<Screenshot> {
+    if *LEFT_OUT.lock().unwrap() {
+        return copy(place);
+    }
     unsafe {
         SetWindowDisplayAffinity(ours, WDA_EXCLUDEFROMCAPTURE);
         // Our window is gone from the picture once Windows has drawn the screen again
         DwmFlush();
         DwmFlush();
-        let shot = copy(place.x, place.y, place.width, place.height);
-        SetWindowDisplayAffinity(ours, WDA_NONE);
-        shot
     }
+    let shot = copy(place);
+    // A macro may have asked for it meanwhile
+    if !*LEFT_OUT.lock().unwrap() {
+        unsafe { SetWindowDisplayAffinity(ours, WDA_NONE) };
+    }
+    shot
 }
 
-unsafe fn copy(x: i32, y: i32, width: i32, height: i32) -> io::Result<Screenshot> {
+/// What leave_out was last told
+static LEFT_OUT: Mutex<bool> = Mutex::new(false);
+
+/// While on, our own window is not in any picture of the screen
+pub fn leave_out(ours: isize, on: bool) {
+    let mut left_out = LEFT_OUT.lock().unwrap();
+    *left_out = on;
+    unsafe { SetWindowDisplayAffinity(ours as HWND, if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) };
+}
+
+pub(crate) fn copy(Place { x, y, width, height }: Place) -> io::Result<Screenshot> {
     let mut info = BITMAPINFO::default();
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -71,6 +93,35 @@ unsafe fn copy(x: i32, y: i32, width: i32, height: i32) -> io::Result<Screenshot
 }
 
 impl Screenshot {
+    /// Pixels are red, green, blue, row by row from the top
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Screenshot {
+        assert_eq!(pixels.len(), width as usize * height as usize * 3);
+        Screenshot { width, height, pixels }
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    pub fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        self.rgb_at(y * self.width as usize + x)
+    }
+
+    /// Counts pixels from the top left, row by row
+    pub(crate) fn rgb_at(&self, i: usize) -> [u8; 3] {
+        let p = &self.pixels[i * 3..i * 3 + 3];
+        [p[0], p[1], p[2]]
+    }
+
+    pub fn crop(&self, x: usize, y: usize, width: usize, height: usize) -> Screenshot {
+        let line = |y: usize| &self.pixels[(y * self.width as usize + x) * 3..][..width * 3];
+        Screenshot::new(width as u32, height as u32, (y..y + height).flat_map(line).copied().collect())
+    }
+
     /// PNG file, made smaller until Discord accepts it
     pub fn png(mut self) -> io::Result<Vec<u8>> {
         loop {
@@ -82,7 +133,7 @@ impl Screenshot {
         }
     }
 
-    fn encode(&self) -> io::Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
         let mut file = Vec::new();
         let mut png = png::Encoder::new(&mut file, self.width, self.height);
         png.set_color(png::ColorType::Rgb);
@@ -133,6 +184,7 @@ mod tests {
         s.halve();
         assert_eq!((s.width, s.height), (2, 2));
         assert_eq!(s.pixels, [0, 0, 9, 2, 0, 9, 0, 2, 9, 2, 2, 9]);
+        assert_eq!(s.crop(1, 0, 1, 2).pixels, [2, 0, 9, 2, 2, 9]);
         assert!(s.png().unwrap().starts_with(b"\x89PNG"));
     }
 

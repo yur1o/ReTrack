@@ -236,7 +236,7 @@ mod tests {
         let dir = temp("library-speed");
         let lib = Library::open(&dir).unwrap();
         let steps = (0..10_000).map(|i| Step { wait: 1000, action: Action::Move { x: i, y: i } }).collect();
-        let first = lib.add("m", &Macro { steps, target: None }).unwrap();
+        let first = lib.add("m", &Macro { steps, ..Default::default() }).unwrap();
         for i in 0..199 {
             fs::copy(&first.path, dir.join(format!("m{i}.retrack"))).unwrap();
         }

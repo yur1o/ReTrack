@@ -74,6 +74,11 @@ impl Hotkeys {
         let more = more_modifiers(&self.current.lock().unwrap(), positions, m);
         self.order(Order::WithHeld(more));
     }
+    /// Makes the hotkeys at these positions also work while the user holds Shift or Ctrl
+    pub fn with_shift_and_ctrl(&self, positions: &[usize]) {
+        let more = positions.iter().flat_map(|&i| shift_and_ctrl(&self.current.lock().unwrap(), i)).collect();
+        self.order(Order::WithHeld(more));
+    }
     pub fn without_held(&self) {
         self.order(Order::WithHeld(vec![]));
     }
@@ -154,6 +159,15 @@ fn more_modifiers(keys: &[Option<Hotkey>], positions: &[usize], m: &Macro) -> Ve
     more
 }
 
+fn shift_and_ctrl(keys: &[Option<Hotkey>], position: usize) -> Vec<(usize, u32)> {
+    let Some(Some(key)) = keys.get(position) else { return vec![] };
+    let own = modifiers(key);
+    let mut more: Vec<u32> = [MOD_SHIFT, MOD_CONTROL, MOD_SHIFT | MOD_CONTROL].map(|m| m | own).to_vec();
+    more.retain(|&all| all != own && !keys.iter().flatten().any(|k| k.vk == key.vk && modifiers(k) == all));
+    more.dedup();
+    more.into_iter().map(|all| (position, all)).collect()
+}
+
 fn with_held(keys: &[Option<Hotkey>], more: &[(usize, u32)]) {
     for id in 0..keys.len() {
         for all in 1..16 {
@@ -217,7 +231,7 @@ mod tests {
 
     fn macro_of(keys: &[(u16, bool)]) -> Macro {
         let step = |&(vk, down): &(u16, bool)| Step { wait: 0, action: Action::Key { key: Key { scan: 0, extended: false, vk }, down } };
-        Macro { steps: keys.iter().map(step).collect(), target: None }
+        Macro { steps: keys.iter().map(step).collect(), ..Default::default() }
     }
 
     #[test]
@@ -238,6 +252,17 @@ mod tests {
         assert_eq!(more_modifiers(&[f3, shift], &[0], &sprint), []);
         // A macro that plays Shift+F3 must not stop itself
         assert_eq!(more_modifiers(&[f3], &[0], &macro_of(&[(VK_LSHIFT, true), (VK_F3, true)])), []);
+    }
+
+    #[test]
+    fn shift_and_ctrl_are_added() {
+        let f2 = Some(plain(VK_F2));
+        assert_eq!(shift_and_ctrl(&[None, f2], 1), [(1, MOD_SHIFT), (1, MOD_CONTROL), (1, MOD_SHIFT | MOD_CONTROL)]);
+        // Shift+F2 is another hotkey here
+        let shift = Some(Hotkey { shift: true, ..plain(VK_F2) });
+        assert_eq!(shift_and_ctrl(&[f2, shift], 0), [(0, MOD_CONTROL), (0, MOD_SHIFT | MOD_CONTROL)]);
+        assert_eq!(shift_and_ctrl(&[shift], 0), [(0, MOD_SHIFT | MOD_CONTROL)]);
+        assert_eq!(shift_and_ctrl(&[None], 0), []);
     }
 
     /// Presses F20 while Shift is held

@@ -1,0 +1,133 @@
+import { T, Icons } from "theme.slint";
+import { Card, Title, Cap, Btn, IconBtn, LinkBtn, Segmented, Stepper, Switch, CutPicture } from "controls.slint";
+import { Api, Mode } from "api.slint";
+
+// Here the user removes what a picture should not look at
+export component PictureEditor inherits Card {
+    property <bool> keep;
+
+    HorizontalLayout {
+        IconBtn {
+            icon: Icons.back;
+            label: "Cancel";
+            clicked => { Api.cut-cancel(); }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            horizontal-stretch: 1;
+            Title { text: "What to look for"; }
+            Cap {
+                text: root.keep ? "Click a removed part to bring it back, or drag over it"
+                    : "Click a part to remove it, or drag to rub it out";
+            }
+        }
+        IconBtn {
+            icon: Icons.undo;
+            label: "Undo, Ctrl+Z";
+            enabled: Api.cut-can-undo;
+            clicked => { Api.cut-undo(); }
+        }
+    }
+
+    canvas := Rectangle {
+        height: 320px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: T.line-strong;
+        background: T.bg;
+        // Small pictures get large pixels, big ones shrink to fit
+        property <float> zoom: min(12, (self.width - 16px) / 1px / max(1, Api.cut-image.width), (self.height - 16px) / 1px / max(1, Api.cut-image.height));
+        picture := CutPicture {
+            width: Api.cut-image.width * canvas.zoom * 1px;
+            height: Api.cut-image.height * canvas.zoom * 1px;
+            source: Api.cut-image;
+            label: "The picture, removed parts show a checkerboard";
+        }
+        touch := TouchArea {
+            mouse-cursor: crosshair;
+            pure function px(at: length, start: length) -> float { (at - start) / 1px / canvas.zoom }
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    Api.cut-press(self.px(self.mouse-x, picture.x), self.px(self.mouse-y, picture.y), 10 / canvas.zoom, root.keep);
+                }
+                if (e.button == PointerEventButton.left && (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel)) {
+                    Api.cut-release();
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    Api.cut-drag(self.px(self.mouse-x, picture.x), self.px(self.mouse-y, picture.y));
+                }
+            }
+        }
+    }
+    Cap {
+        text: Api.cut-problem != "" ? Api.cut-problem
+            : Api.mode == Mode.recording ? "After Done, click the picture in your game to continue"
+            : "Removed parts are ignored, so they may look like anything";
+        color: Api.cut-problem == "" ? T.muted : T.red;
+        accessible-live-region: polite;
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        Btn {
+            text: "Remove background";
+            clicked => { Api.cut-background(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Cap { text: "Similar colors"; color: T.soft; min-width: self.preferred-width; }
+        Stepper {
+            label: "Similar colors, how different a color may be to go along";
+            low: 1;
+            high: 100;
+            step: 1;
+            field: 40px;
+            value: Api.cut-reach;
+            set(v) => { Api.cut-reach = v; }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        // While recording a click on the picture itself does this
+        if Api.mode == Mode.idle: Switch {
+            text: "Click it when found";
+            on: Api.cut-click;
+            clicked => { Api.cut-click = !Api.cut-click; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Cap { text: "Must match"; color: T.soft; min-width: self.preferred-width; }
+        Stepper {
+            label: "How much of the picture must match, in percent";
+            low: 50;
+            high: 100;
+            step: 5;
+            field: 40px;
+            suffix: "%";
+            value: Api.cut-like;
+            set(v) => { Api.cut-like = v; }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Segmented {
+            label: "What a click does";
+            options: ["Remove", "Bring back"];
+            value: root.keep ? 1 : 0;
+            picked(i) => { root.keep = i == 1; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            LinkBtn {
+                text: "Start over";
+                clicked => { Api.cut-reset(); }
+            }
+        }
+        Btn {
+            text: "Done";
+            primary: true;
+            clicked => { Api.cut-done(); }
+        }
+    }
+}

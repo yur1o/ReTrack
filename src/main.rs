@@ -84,6 +84,28 @@ fn wire(app: &App) {
     api.on_set_wait(|ms| with(move |s| s.set_wait(ms)));
     api.on_add_click(|| with(|s| s.add_click()));
     api.on_add_key(|| with(|s| s.add_key()));
+    api.on_add_watch(|picture| with(move |s| s.add_watch(picture)));
+    api.on_set_give_up(|seconds| with(move |s| s.set_give_up(seconds)));
+    api.on_set_go_on(|on| with(move |s| s.set_go_on(on)));
+    api.on_edit_picture(|| with(|s| s.edit_picture()));
+    api.on_cut_press(|x, y, radius, keep| {
+        with(move |s| {
+            let reach = s.cut_reach();
+            s.cut(|c| c.press((x, y), radius, keep, reach))
+        })
+    });
+    api.on_cut_drag(|x, y| with(move |s| s.cut(|c| c.drag((x, y)))));
+    api.on_cut_release(|| with(|s| s.cut(|c| c.release())));
+    api.on_cut_background(|| {
+        with(|s| {
+            let reach = s.cut_reach();
+            s.cut(|c| c.remove_background(reach))
+        })
+    });
+    api.on_cut_reset(|| with(|s| s.cut(|c| c.reset())));
+    api.on_cut_undo(|| with(|s| s.cut(|c| c.undo())));
+    api.on_cut_done(|| with(|s| s.close_cut(true)));
+    api.on_cut_cancel(|| with(|s| s.close_cut(false)));
     api.on_undo(|| with(|s| s.step_back(false)));
     api.on_redo(|| with(|s| s.step_back(true)));
 

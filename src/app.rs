@@ -4,14 +4,18 @@ use engine::capture::Capture;
 use engine::clicker::{ClickOptions, Clicker};
 use engine::hotkeys::{self, Hotkeys};
 use engine::library::{Entry, Library};
-use engine::model::{Action, Button, Macro};
+use engine::cutout::Cutout;
+use engine::look::{Finder, Picture};
+use engine::model::{Action, Button, Look, Macro, Watch};
+use engine::pick::{Pick, Picked, Picker};
 use engine::play::{End, PlayOptions, Player, Progress, Repeat};
-use engine::record::{RecordOptions, Recorder};
-use engine::settings::Settings;
+use engine::record::{CLICK_IT, CLICKED, NOTHING, RecordOptions, Recorder};
+use engine::settings::{HOTKEYS, Settings};
 use engine::screenshot::{self, Screenshot};
 use engine::webhook::{self, Message};
 use engine::{edit, format, target};
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, ModelRc, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
+use std::any::Any;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,7 +26,7 @@ use ui::{Api, App, HotkeyRow, MacroItem, Mode, View};
 const UNDO_LIMIT: usize = 100;
 /// Shortest time between Discord messages. It refuses more than about 30 a minute.
 const MESSAGE_GAP: Duration = Duration::from_secs(10);
-const HOTKEY_LABELS: [&str; 4] = ["Record", "Play or stop", "Pause", "Auto clicker"];
+const HOTKEY_LABELS: [&str; HOTKEYS] = ["Record", "Play or stop", "Pause", "Auto clicker", "Add a wait while recording"];
 
 enum Job {
     Idle,
@@ -32,13 +36,19 @@ enum Job {
     Clicking(Clicker, Instant),
 }
 
-/// What a waiting capture is for
+/// What the user is asked for
 #[derive(Clone, Copy, PartialEq)]
 enum Waiting {
     Hotkey(usize),
     Spot,
     AddClick,
     AddKey,
+    AddColor,
+    AddPicture,
+    /// A color or picture, for the macro that is being recorded
+    WhileRecording,
+    /// Done or Cancel for a picture that is already in the macro
+    EditPicture(usize),
 }
 
 pub struct State {
@@ -56,7 +66,16 @@ pub struct State {
     job: Job,
     /// Counts playbacks, so an old one that ends late is ignored
     run: u64,
-    waiting: Option<(Waiting, Capture)>,
+    /// With the Capture or Picker that waits. Dropping it cancels.
+    waiting: Option<(Waiting, Box<dyn Any>)>,
+    /// The picture that is open in the picture editor
+    cut: Option<Cutout>,
+    /// Where that picture was picked
+    cut_at: (i32, i32),
+    /// What picture_hint said last, and when
+    hint: (usize, Instant),
+    /// The game that gets the keyboard back when the picture editor closes
+    game: isize,
     hotkeys: Hotkeys,
     taken: Vec<usize>,
     timer: Timer,
@@ -96,7 +115,8 @@ pub fn start(app: App, folder: &Path) -> std::io::Result<()> {
             0 => s.record(false),
             1 => s.play(),
             2 => s.pause(),
-            _ => s.toggle_clicker(),
+            3 => s.toggle_clicker(),
+            _ => s.pick_while_recording(),
         })
     });
     let steps = Rc::new(Steps::default());
@@ -104,7 +124,7 @@ pub fn start(app: App, folder: &Path) -> std::io::Result<()> {
     let mut s = State {
         app, settings, settings_file, folder: macros, library, steps, hotkeys,
         list: vec![], open: None, undo: vec![], redo: vec![], job: Job::Idle, run: 0,
-        waiting: None, taken: vec![], timer: Timer::default(),
+        waiting: None, cut: None, cut_at: (0, 0), hint: (NOTHING, Instant::now()), game: 0, taken: vec![], timer: Timer::default(),
     };
     s.show_settings();
     s.set_hotkeys();
@@ -181,6 +201,7 @@ impl State {
         self.timer.start(TimerMode::Repeated, Duration::from_millis(250), || {
             with(|s| {
                 s.tick();
+                s.picture_hint();
                 s.update_discord();
             })
         });
@@ -195,6 +216,27 @@ impl State {
             self.api().set_strip(false);
         }
         win::no_focus(false);
+        screenshot::leave_out(win::hwnd() as isize, false);
+    }
+
+    /// Tells the user to click the picture that was just picked, and that the click was seen
+    fn picture_hint(&mut self) {
+        let Job::Recording(r, _) = &self.job else { return };
+        let hint = r.hint();
+        if hint != self.hint.0 {
+            self.hint = (hint, Instant::now());
+            // An error stays until something else is said
+            if hint == NOTHING && self.api().get_notice_is_error() {
+                return;
+            }
+            self.say(match hint {
+                CLICK_IT => "Now click the picture to continue",
+                CLICKED => "Got it, the macro will click this picture",
+                _ => "",
+            });
+        } else if hint == CLICKED && !self.api().get_notice_is_error() && !self.api().get_notice().is_empty() && self.hint.1.elapsed() > Duration::from_secs(4) {
+            self.say("");
+        }
     }
 
     /// Sends a Discord update when it is time for one
@@ -210,9 +252,14 @@ impl State {
             return;
         }
         *told = (p.loops, p.elapsed);
-        let run = self.run_length();
+        let mut run = self.run_length();
+        // Nobody knows how long it will wait for the screen, so go by the runs so far
+        let watches = self.open.as_ref().is_some_and(|(_, m)| m.watches());
+        if watches {
+            run = p.elapsed.div_f32(p.loops.max(1) as f32 + p.position);
+        }
         let left = match set.repeat {
-            1 => ("Ends", run.saturating_mul(set.repeat_times as u32).saturating_sub(p.elapsed)),
+            1 if !watches || p.loops > 0 => ("Ends", run.saturating_mul(set.repeat_times as u32).saturating_sub(p.elapsed)),
             2 => ("Ends", Duration::from_secs(set.repeat_minutes as u64 * 60).saturating_sub(p.elapsed)),
             _ if every_run => ("Next update", run.mul_f32(1.0 - p.position.clamp(0.0, 1.0)).max(gap)),
             _ => ("Next update", gap),
@@ -242,7 +289,10 @@ impl State {
         let api = self.api();
         let (time, count, progress) = match &self.job {
             Job::Idle => return,
-            Job::Recording(r, since) => (since.elapsed(), text::count(r.count() as u64, "step"), 0.0),
+            Job::Recording(r, since) => {
+                let hint = self.settings.hotkeys[4].map(|k| format!("  ·  {} adds a wait", hotkeys::name(k)));
+                (since.elapsed(), text::count(r.count() as u64, "step") + &hint.unwrap_or_default(), 0.0)
+            }
             Job::Clicking(c, since) => (since.elapsed(), text::count(c.count(), "click"), 0.0),
             Job::Playing { player, .. } => {
                 let p = player.progress();
@@ -252,6 +302,7 @@ impl State {
                     1 => format!("Loop {} of {}", text::number((p.loops as u64 + 1).min(self.settings.repeat_times as u64)), text::number(self.settings.repeat_times as u64)),
                     _ => format!("Loop {run}"),
                 };
+                let count = if p.waiting { "Waiting for the screen".into() } else { count };
                 (p.elapsed, count, p.position)
             }
         };
@@ -278,9 +329,12 @@ impl State {
                 let options = RecordOptions {
                     follow_window: self.settings.follow_window,
                     ignore: self.settings.hotkeys.iter().flatten().copied().collect(),
+                    with_shift: [0, 4].iter().filter_map(|&i| self.settings.hotkeys[i]).collect(),
                 };
                 match Recorder::start(options) {
                     Ok(r) => {
+                        self.hotkeys.with_shift_and_ctrl(&[0, 4]);
+                        self.hint = (NOTHING, Instant::now());
                         self.job = Job::Recording(r, Instant::now());
                         self.api().set_view(View::Main);
                         self.running(Mode::Recording);
@@ -290,6 +344,21 @@ impl State {
             }
             other => self.job = other,
         }
+    }
+
+    /// Stops the recording for a moment to pick what the macro has to wait for here
+    fn pick_while_recording(&mut self) {
+        let Job::Recording(r, _) = &self.job else { return };
+        if self.waiting.is_some() {
+            return;
+        }
+        r.pause();
+        // Asked now, because once the picker closes our own window can be in front
+        self.game = win::front();
+        let done = move |p| later(move |s| s.got_pick(Waiting::WhileRecording, p));
+        let picker = Picker::start(Pick::Either, r.target().cloned(), win::hwnd() as isize, done);
+        self.waiting = Some((Waiting::WhileRecording, Box::new(picker)));
+        self.say("");
     }
 
     fn keep(&mut self, mut m: Macro) {
@@ -344,6 +413,10 @@ impl State {
             win::give_focus_away();
         }
         self.hotkeys.with_held(&[1, 2], &m);
+        // Our own window must not hide what the macro looks for
+        if m.watches() {
+            screenshot::leave_out(win::hwnd() as isize, true);
+        }
         self.run += 1;
         let run = self.run;
         let picture = self.wants_picture().then(|| (m.target.clone(), win::hwnd() as isize));
@@ -379,6 +452,11 @@ impl State {
                 let title = self.open.as_ref().and_then(|(_, m)| m.target.as_ref()).map(|t| t.title.clone()).unwrap_or_default();
                 self.fail(format!("The window \"{title}\" is not open. Open it, then play again."));
                 self.stopped_early(p, "The macro's window was closed or minimized.");
+            }
+            End::NotSeen => {
+                let why = "The color or picture the macro waited for did not show up.";
+                self.fail(why);
+                self.stopped_early(p, why);
             }
             End::Blocked => {
                 self.fail("Windows blocked the input. If the game runs as administrator, start ReTrack as administrator too.");
@@ -480,9 +558,10 @@ impl State {
                 self.steps.show(&Macro::default());
             }
         }
-        api.set_selected_rows(0);
+        api.set_has_watch(self.open.as_ref().is_some_and(|(_, m)| m.watches()));
         api.set_can_undo(!self.undo.is_empty());
         api.set_can_redo(!self.redo.is_empty());
+        self.count_selected();
     }
 
     fn open_macro(&mut self, e: Entry, m: Macro) {
@@ -615,7 +694,15 @@ impl State {
     }
 
     fn count_selected(&self) {
-        self.api().set_selected_rows(self.steps.selected().len() as i32);
+        let api = self.api();
+        api.set_selected_rows(self.steps.selected().len() as i32);
+        let watch = self.steps.watch();
+        api.set_watch_selected(watch.is_some());
+        api.set_picture_selected(watch.is_some_and(|w| matches!(w.look, Look::Picture(_))));
+        if let Some(w) = watch {
+            api.set_give_up(w.limit as i32);
+            api.set_go_on(w.go_on);
+        }
     }
 
     /// Changes the open macro, saves it, and makes it undoable
@@ -666,6 +753,21 @@ impl State {
         }
     }
 
+    pub fn set_give_up(&mut self, seconds: i32) {
+        self.change_watches(|w| w.limit = seconds.clamp(1, 86_400) as u32);
+    }
+
+    pub fn set_go_on(&mut self, on: bool) {
+        self.change_watches(|w| w.go_on = on);
+    }
+
+    fn change_watches(&mut self, f: impl Fn(&mut Watch)) {
+        let (rows, selected) = (self.steps.selected(), self.steps.selection());
+        self.change(|m| edit::change_watches(m, &rows, f));
+        self.steps.select(selected);
+        self.count_selected();
+    }
+
     pub fn step_back(&mut self, redo: bool) {
         if !self.idle() {
             return;
@@ -683,24 +785,30 @@ impl State {
         }
     }
 
-    /// New steps go after the selected lines, or at the end
-    fn insert(&mut self, f: impl FnOnce(&mut Macro, usize)) {
+    /// New steps go after the selected lines, or at the end. Selects the line of the step this far into them.
+    fn insert(&mut self, select: usize, f: impl FnOnce(&mut Macro, usize)) {
         let Some((_, m)) = &self.open else { return };
         let at = self.steps.selected().last().map_or(m.steps.len(), |r| r.steps.end);
         self.change(|m| f(m, at));
-        self.steps.select_step(at + 1);
+        self.steps.select_step(at + select);
         self.count_selected();
     }
 
-    // ---- waiting for a key or click ----
+    // ---- waiting for a key, click or pick ----
 
     /// Starts waiting, or cancels when it already waits for the same thing
     fn wait_for(&mut self, what: Waiting) {
         let same = self.waiting.take().is_some_and(|(w, _)| w == what);
         if !same && matches!(self.job, Job::Idle) {
-            let capture = match what {
-                Waiting::Hotkey(_) | Waiting::AddKey => Capture::key(move |k| later(move |s| s.got_key(what, k))),
-                Waiting::Spot | Waiting::AddClick => Capture::click(move |p| later(move |s| s.got_click(what, p))),
+            let capture: Box<dyn Any> = match what {
+                Waiting::Hotkey(_) | Waiting::AddKey => Box::new(Capture::key(move |k| later(move |s| s.got_key(what, k)))),
+                Waiting::Spot | Waiting::AddClick => Box::new(Capture::click(move |p| later(move |s| s.got_click(what, p)))),
+                _ => {
+                    let target = self.open.as_ref().and_then(|(_, m)| m.target.clone());
+                    let done = move |p| later(move |s| s.got_pick(what, p));
+                    let pick = if what == Waiting::AddPicture { Pick::Picture } else { Pick::Color };
+                    Box::new(Picker::start(pick, target, win::hwnd() as isize, done))
+                }
             };
             self.waiting = Some((what, capture));
         }
@@ -713,6 +821,8 @@ impl State {
         self.api().set_adding(match what {
             Some(Waiting::AddClick) => 1,
             Some(Waiting::AddKey) => 2,
+            Some(Waiting::AddColor) => 3,
+            Some(Waiting::AddPicture) => 4,
             _ => 0,
         });
         self.show_hotkeys();
@@ -739,7 +849,7 @@ impl State {
                     self.fail("A hotkey needs a normal key too, for example Ctrl+F6.");
                     return;
                 }
-                if let Some(other) = (0..4).find(|&o| o != i && self.settings.hotkeys[o] == Some(hotkey)) {
+                if let Some(other) = (0..HOTKEYS).find(|&o| o != i && self.settings.hotkeys[o] == Some(hotkey)) {
                     self.fail(format!("{} is already used for {}.", hotkeys::name(hotkey), HOTKEY_LABELS[other]));
                     return;
                 }
@@ -747,7 +857,7 @@ impl State {
                 self.save_settings();
                 self.set_hotkeys();
             }
-            _ => self.insert(|m, at| edit::insert_key(m, at, key)),
+            _ => self.insert(1, |m, at| edit::insert_key(m, at, key)),
         }
     }
 
@@ -764,15 +874,138 @@ impl State {
             return;
         }
         let Some((_, m)) = &self.open else { return };
-        let (ox, oy) = match m.target.as_ref().map(target::origin) {
-            None => (0, 0),
-            Some(Some(corner)) => corner,
-            Some(None) => {
-                self.fail("Open the macro's window first, so the click lands in the right place.");
-                return;
-            }
+        let Some((x, y)) = m.target.as_ref().map_or(Some((x, y)), |t| target::recorded(t, x, y)) else {
+            self.fail("Open the macro's window first, so the click lands in the right place.");
+            return;
         };
-        self.insert(|m, at| edit::insert_click(m, at, x - ox, y - oy, Button::Left));
+        self.insert(1, |m, at| edit::insert_click(m, at, x, y, Button::Left));
+    }
+
+    fn got_pick(&mut self, what: Waiting, picked: std::io::Result<Option<Picked>>) {
+        if !self.done_waiting(what) {
+            return;
+        }
+        let picked = picked.unwrap_or_else(|e| {
+            self.fail(e.to_string());
+            None
+        });
+        match picked {
+            Some(Picked::Picture { x, y, picture }) => {
+                self.cut_at = (x, y);
+                self.cut_out(what, picture);
+            }
+            picked => self.add_pick(picked),
+        }
+    }
+
+    /// Puts it in the macro. None goes on without one.
+    fn add_pick(&mut self, picked: Option<Picked>) {
+        if let Job::Recording(r, _) = &self.job {
+            if picked.is_some() {
+                // So a second picture gets the message again
+                self.hint.0 = NOTHING;
+            }
+            return r.resume(picked);
+        }
+        match picked {
+            Some(Picked::Color { x, y, rgb }) => self.insert(0, |m, at| edit::insert_color(m, at, x, y, rgb)),
+            Some(Picked::Picture { picture, .. }) => self.insert(0, |m, at| edit::insert_picture(m, at, picture)),
+            None => {}
+        }
+    }
+
+    // ---- picture editor ----
+
+    /// Opens the picture editor. Until it is closed everything else waits.
+    fn cut_out(&mut self, what: Waiting, picture: Picture) {
+        self.waiting = Some((what, Box::new(())));
+        self.api().set_cut_like(picture.like as i32);
+        self.api().set_cut_click(picture.click);
+        self.cut = Some(Cutout::new(picture));
+        self.api().set_strip(false);
+        self.api().set_view(View::Picture);
+        self.show_cut();
+        if let Job::Recording(..) = self.job {
+            // Escape and Enter are for the editor now
+            win::no_focus(false);
+            win::to_front(win::hwnd() as isize);
+        }
+    }
+
+    fn show_cut(&self) {
+        let Some(cut) = &self.cut else { return };
+        let (width, height) = cut.picture.shot.size();
+        // A trace of the removed parts stays, to see what can be brought back
+        let mut shown = cut.picture.rgba();
+        shown.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = (*alpha).max(40));
+        self.api().set_cut_image(Image::from_rgba8(SharedPixelBuffer::clone_from_slice(&shown, width as u32, height as u32)));
+        self.api().set_cut_can_undo(cut.can_undo());
+        self.api().set_cut_problem("".into());
+    }
+
+    /// Runs one of the tools
+    pub fn cut(&mut self, f: impl FnOnce(&mut Cutout)) {
+        if let Some(cut) = &mut self.cut {
+            f(cut);
+            self.show_cut();
+        }
+    }
+
+    pub fn cut_reach(&self) -> u8 {
+        self.api().get_cut_reach().clamp(1, 100) as u8
+    }
+
+    pub fn close_cut(&mut self, done: bool) {
+        let Some(cut) = &self.cut else { return };
+        if done && Finder::new(&cut.picture).is_none() {
+            self.api().set_cut_problem("What is left is almost one color. Bring back some of what is around it.".into());
+            return;
+        }
+        let (like, click) = (self.api().get_cut_like().clamp(1, 100) as u8, self.api().get_cut_click());
+        let picture = self.cut.take().map(|c| Picture { like, click, ..c.picture }).filter(|_| done);
+        let what = self.waiting.take().map(|(what, _)| what);
+        self.show_waiting();
+        if let Job::Recording(..) = self.job {
+            self.api().set_view(View::Main);
+            self.api().set_strip(self.settings.strip && !self.settings.compact);
+            win::to_front(self.game);
+            win::no_focus(true);
+            // The window toolkit sets the style again a moment later, when it is no longer on top
+            Timer::single_shot(Duration::from_millis(200), || {
+                with(|s| {
+                    if !matches!(s.job, Job::Idle) && s.cut.is_none() {
+                        win::no_focus(true);
+                    }
+                })
+            });
+        } else {
+            self.api().set_view(View::Editor);
+        }
+        if let Some(Waiting::EditPicture(i)) = what {
+            let selected = self.steps.selection();
+            self.change(|m| {
+                if let (Some(old), Some(new)) = (m.pictures.get_mut(i), picture) {
+                    *old = Arc::new(new);
+                }
+            });
+            self.steps.select(selected);
+            self.count_selected();
+        } else {
+            let (x, y) = self.cut_at;
+            self.add_pick(picture.map(|picture| Picked::Picture { x, y, picture }));
+        }
+    }
+
+    pub fn edit_picture(&mut self) {
+        let (Some((_, m)), Some(Watch { look: Look::Picture(i), .. }), true) = (&self.open, self.steps.watch(), self.idle()) else { return };
+        if let Some(picture) = m.pictures.get(i) {
+            let picture = Picture::clone(picture);
+            self.cut_out(Waiting::EditPicture(i), picture);
+        }
+    }
+
+    pub fn add_watch(&mut self, picture: bool) {
+        self.wait_for(if picture { Waiting::AddPicture } else { Waiting::AddColor });
     }
 
     pub fn add_click(&mut self) {
@@ -788,7 +1021,7 @@ impl State {
     }
 
     pub fn change_hotkey(&mut self, i: usize) {
-        if i < 4 {
+        if i < HOTKEYS {
             self.wait_for(Waiting::Hotkey(i));
         }
     }
@@ -805,7 +1038,7 @@ impl State {
             Some((Waiting::Hotkey(i), _)) => Some(*i),
             _ => None,
         };
-        let rows: Vec<HotkeyRow> = (0..4)
+        let rows: Vec<HotkeyRow> = (0..HOTKEYS)
             .map(|i| HotkeyRow {
                 label: HOTKEY_LABELS[i].into(),
                 key: self.settings.hotkeys[i].map(hotkeys::name).unwrap_or_default().into(),
@@ -935,7 +1168,7 @@ fn drop_last_click(m: &mut Macro) {
 fn stop_click_is_dropped() {
     use engine::model::Step;
     let click = |down| Step { wait: 1, action: Action::Button { button: Button::Left, down } };
-    let mut m = Macro { steps: vec![click(true), click(false), click(true), click(false)], target: None };
+    let mut m = Macro { steps: vec![click(true), click(false), click(true), click(false)], ..Default::default() };
     drop_last_click(&mut m);
     assert_eq!(m.steps, [click(true), click(false)]);
 }

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::ClientToScreen, System::LibraryLoader::GetModuleHandleW, System::Threading::*,
+    Foundation::*, Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow}, System::LibraryLoader::GetModuleHandleW, System::Threading::*,
     UI::HiDpi::*, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
 };
 
@@ -33,6 +33,11 @@ impl Drop for RealPixels {
 
 pub fn top_priority() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+}
+
+/// For longer work, so it does not hold up other programs
+pub fn normal_priority() {
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
 }
 
 /// A flag threads can sleep on
@@ -167,6 +172,8 @@ pub fn input(action: Action) -> INPUT {
             };
             mouse(0, 0, data, if down { press } else { release })
         }
+        // Nothing to send, so an empty movement
+        Action::Watch(_) => mouse(0, 0, 0, MOUSEEVENTF_MOVE),
         Action::Key { key, down } => {
             // These two share a scan code, and some software keys have none
             let by_vk = key.scan == 0 || matches!(key.vk, VK_PAUSE | VK_NUMLOCK);
@@ -255,6 +262,60 @@ pub fn place(hwnd: HWND) -> Option<Place> {
     };
     (ok && size.right > 0 && size.bottom > 0)
         .then_some(Place { x: corner.x, y: corner.y, width: size.right, height: size.bottom })
+}
+
+/// Gives the inside of a window this size again, because many games do not grow their menus evenly with the window.
+/// Waits until it is done. Leaves it alone if it cannot be resized or would not fit on its monitor.
+pub fn restore_size(hwnd: HWND, width: i32, height: i32) {
+    let is_right = || place(hwnd).is_some_and(|p| (p.width, p.height) == (width, height));
+    let wait = || (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        is_right()
+    });
+    unsafe {
+        if width <= 0 || height <= 0 || is_right() || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0 {
+            return;
+        }
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);
+        let work = monitor.rcWork;
+        if width > work.right - work.left || height > work.bottom - work.top {
+            return;
+        }
+        // As wide as the monitor, so it was probably maximized
+        let mut done = false;
+        if width == work.right - work.left && IsZoomed(hwnd) == 0 {
+            ShowWindowAsync(hwnd, SW_MAXIMIZE);
+            done = wait();
+        }
+        if !done {
+            if IsZoomed(hwnd) != 0 {
+                ShowWindowAsync(hwnd, SW_RESTORE);
+                wait();
+            }
+            let (mut outer, mut inner) = (RECT::default(), RECT::default());
+            GetWindowRect(hwnd, &mut outer);
+            GetClientRect(hwnd, &mut inner);
+            let (w, h) = (outer.right - outer.left - inner.right + width, outer.bottom - outer.top - inner.bottom + height);
+            let x = outer.left.min(work.right - w).max(work.left);
+            let y = outer.top.min(work.bottom - h).max(work.top);
+            SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            wait();
+        }
+    }
+    // The program has to draw itself at the new size
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+/// All monitors together
+pub fn screen() -> Place {
+    let metric = |index| unsafe { GetSystemMetrics(index) };
+    Place {
+        x: metric(SM_XVIRTUALSCREEN),
+        y: metric(SM_YVIRTUALSCREEN),
+        width: metric(SM_CXVIRTUALSCREEN),
+        height: metric(SM_CYVIRTUALSCREEN),
+    }
 }
 
 pub fn describe(hwnd: HWND) -> Option<Target> {
@@ -366,10 +427,10 @@ pub mod testing {
     }
 
     /// Notes when the keys we send arrive
-    pub struct Watch(u32, thread::JoinHandle<Vec<(Instant, u16, bool)>>);
+    pub struct KeyWatch(u32, thread::JoinHandle<Vec<(Instant, u16, bool)>>);
 
-    impl Watch {
-        pub fn start() -> Watch {
+    impl KeyWatch {
+        pub fn start() -> KeyWatch {
             unsafe extern "system" fn seen(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
                 let k = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
                 if k.dwExtraInfo == OUR_INPUT {
@@ -387,7 +448,7 @@ pub mod testing {
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {}
                 SEEN.take()
             });
-            Watch(is_ready.recv().unwrap(), thread)
+            KeyWatch(is_ready.recv().unwrap(), thread)
         }
         pub fn stop(self) -> Vec<(Instant, u16, bool)> {
             unsafe { PostThreadMessageW(self.0, WM_QUIT, 0, 0) };

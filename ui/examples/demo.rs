@@ -1,11 +1,11 @@
 //! Shows the window with made up data.
 //! demo <state> [--shot file.png], "demo tour" to go through the window sizes, or "demo check" to click through the window without showing it.
 use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent, software_renderer::*};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, ModelRc, ModelTracker, PlatformError, SharedString, VecModel};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, ModelRc, ModelTracker, PlatformError, SharedPixelBuffer, SharedString, VecModel};
 use std::{cell::Cell, cell::RefCell, rc::Rc, time::Duration};
 use ui::*;
 
-const STATES: &str = "idle empty recording playing paused clicking editor editor-big settings strip strip-recording strip-paused strip-error editor-adding editor-empty compact compact-recording compact-playing compact-paused compact-clicking compact-empty compact-error unopened error long tour";
+const STATES: &str = "idle empty recording playing paused clicking editor editor-big settings strip strip-recording strip-paused strip-error editor-adding editor-empty editor-wait picture picture-problem picture-recording strip-hint strip-got compact compact-recording compact-playing compact-paused compact-clicking compact-empty compact-error unopened error long tour";
 
 fn list<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
@@ -15,10 +15,10 @@ fn fill(app: &App, state: &str) {
     let api = app.global::<Api>();
     let long = state == "long";
     let empty = state.ends_with("empty") && state != "editor-empty";
-    api.set_version("0.1.0".into());
-    let keys = if long { ["Ctrl+F2", "Ctrl+F3", "Pause", "CapsLock"] } else { ["F2", "F3", "F4", "F8"] };
-    let labels = ["Record", "Play or stop", "Pause", "Auto clicker"];
-    api.set_hotkeys(list((0..4).map(|i| HotkeyRow {
+    api.set_version("0.2.0".into());
+    let keys = if long { ["Ctrl+F2", "Ctrl+F3", "Pause", "CapsLock", "F6"] } else { ["F2", "F3", "F4", "F8", "F6"] };
+    let labels = ["Record", "Play or stop", "Pause", "Auto clicker", "Add a wait while recording"];
+    api.set_hotkeys(list((0..5).map(|i| HotkeyRow {
         label: labels[i].into(), key: keys[i].into(),
         listening: state == "settings" && i == 1, taken: state == "settings" && i == 3,
     }).collect()));
@@ -55,10 +55,14 @@ fn fill(app: &App, state: &str) {
         api.set_progress(progress);
     };
     match state.trim_start_matches("strip-").trim_start_matches("compact-") {
-        "recording" => run(Mode::Recording, "00:00:12", "214 steps", 0.0),
+        "recording" => run(Mode::Recording, "00:00:12", "214 steps  ·  F6 adds a wait", 0.0),
         "playing" | "strip" => run(Mode::Playing, "00:04:37", "Loop 3 of 10", 0.27),
         "paused" => run(Mode::Paused, "00:04:37", "Loop 3 of 10", 0.27),
         "clicking" => run(Mode::Clicking, "00:02:00", "1,204 clicks", 0.0),
+        "hint" | "got" => {
+            run(Mode::Recording, "00:00:12", "2 steps", 0.0);
+            api.set_notice(if state == "strip-hint" { "Now click the picture to continue" } else { "Got it, the macro will click this picture" }.into());
+        }
         "error" => {
             api.set_notice("The macro stopped because the Timesheet window was closed. Open it and press Play to start again.".into());
             api.set_notice_is_error(true);
@@ -79,6 +83,24 @@ fn fill(app: &App, state: &str) {
     }
     api.set_strip(state.starts_with("strip"));
     api.set_compact(state.starts_with("compact"));
+    if state.starts_with("picture") {
+        // A white arrow on a dark ground, with the ground removed
+        let pixels: Vec<u8> = (0..70 * 70).flat_map(|i| {
+            let (x, y) = (i % 70, i / 70i32);
+            let far = (x + (y - 35).abs() * 3 / 2 - 48).abs();
+            let on = (18..=52).contains(&y) && x > 15;
+            if on && far < 6 { [255; 4] } else if on && far < 12 { [0, 0, 0, 255] } else { [14, 15, 19, 40] }
+        }).collect();
+        api.set_cut_image(slint::Image::from_rgba8(SharedPixelBuffer::clone_from_slice(&pixels, 70, 70)));
+        api.set_cut_can_undo(true);
+        if state == "picture-recording" {
+            api.set_mode(Mode::Recording);
+        }
+        if state == "picture-problem" {
+            api.set_cut_problem("What is left is almost one color. Bring back some of what is around it.".into());
+        }
+        api.set_view(View::Picture);
+    }
     if state.starts_with("editor") {
         let kinds = [
             (StepKind::Move, "Move mouse", "to 812, 604", "0 ms"), (StepKind::Click, "Click left", "at 812, 604", "120 ms"),
@@ -89,9 +111,18 @@ fn fill(app: &App, state: &str) {
         api.set_adding((state == "editor-adding") as i32);
         api.set_rows(list((0..n).map(|i| {
             let (kind, title, detail, wait) = kinds[i % 6];
-            StepRow { kind, title: title.into(), detail: detail.into(), wait: wait.into(), selected: i == 1 || i == 2 }
+            StepRow { kind, title: title.into(), detail: detail.into(), wait: wait.into(), selected: state != "editor-wait" && (i == 1 || i == 2), ..Default::default() }
         }).collect()));
-        (api.set_selected_rows(n.min(2) as i32), api.set_can_undo(true), api.set_view(View::Editor));
+        if state == "editor-wait" {
+            let rows = api.get_rows();
+            let art = |i: i32| if (i % 120 - 60).abs() + (i / 120 - 20).abs() * 2 < 40 { [250, 180, 60, 255] } else { [0; 4] };
+            let art = SharedPixelBuffer::clone_from_slice(&(0..120 * 40).flat_map(art).collect::<Vec<u8>>(), 120, 40);
+            let color = StepRow { kind: StepKind::Color, title: "Wait for color".into(), detail: "#3FBF5A at 812, 604".into(), color: slint::Color::from_rgb_u8(63, 191, 90), selected: true, ..rows.row_data(0).unwrap() };
+            rows.set_row_data(3, StepRow { kind: StepKind::Picture, title: "Wait for picture".into(), detail: "120 x 40".into(), color: Default::default(), selected: false, picture: slint::Image::from_rgba8(art), ..color.clone() });
+            rows.set_row_data(1, color);
+            (api.set_has_watch(true), api.set_watch_selected(true), api.set_picture_selected(true), api.set_give_up(60));
+        }
+        (api.set_selected_rows(if state == "editor-wait" { 1 } else { n.min(2) as i32 }), api.set_can_undo(true), api.set_view(View::Editor));
     }
 }
 
@@ -222,7 +253,8 @@ fn check() {
     }
     watch! {
         on_record() on_play() on_pause() on_options_changed() on_select(i) on_rename(i, n) on_delete(i) on_row_clicked(i, s, c)
-        on_select_all() on_delete_rows() on_set_wait(ms) on_add_click() on_add_key() on_undo() on_redo() on_toggle_clicker()
+        on_select_all() on_delete_rows() on_set_wait(ms) on_add_click() on_add_key() on_add_watch(p) on_set_give_up(s) on_set_go_on(b) on_edit_picture()
+        on_cut_drag(x, y) on_cut_release() on_cut_background() on_cut_reset() on_cut_undo() on_cut_done() on_cut_cancel() on_undo() on_redo() on_toggle_clicker()
         on_change_hotkey(i) on_settings_changed() on_test_webhook() on_drag() on_minimize() on_close() on_import()
     }
     let took = || std::mem::take(&mut *log.borrow_mut());
@@ -340,15 +372,37 @@ fn check() {
     ctrl("z");
     ctrl("y");
     assert_eq!(took(), ["delete_rows", "undo", "redo"]);
-    t.click(120., 584.);
+    t.click(120., 556.);
     t.typed("250");
     special(Key::Delete);
     special(Key::Return);
-    t.click(204., 584.);
+    t.click(204., 556.);
     assert_eq!(took(), ["set_wait 250", "set_wait 250"], "Delete in the field must not delete steps");
-    t.click(344., 584.);
-    t.click(438., 584.);
+    t.click(344., 556.);
+    t.click(438., 556.);
     assert_eq!(took(), ["add_click", "add_key"]);
+    t.click(350., 608.);
+    t.click(440., 608.);
+    assert_eq!(took(), ["add_watch false", "add_watch true"]);
+    // The row for giving up, which moves the others up
+    (api.set_has_watch(true), api.set_watch_selected(true), api.set_give_up(60), api.set_selected_rows(1));
+    t.wait(10);
+    t.click(150., 608.);
+    ctrl("a");
+    t.typed("5");
+    special(Key::Return);
+    t.click(440., 608.);
+    assert_eq!(took(), ["set_give_up 5", "set_go_on true"]);
+    // Another line has another number
+    t.click(150., 608.);
+    t.click(200., 252.);
+    api.set_give_up(30);
+    t.wait(10);
+    t.click(150., 608.);
+    special(Key::Return);
+    assert_eq!(took().last().unwrap(), "set_give_up 30");
+    api.set_has_watch(false);
+    t.wait(10);
     api.set_adding(2);
     t.wait(10);
     special(Key::Delete);
@@ -362,6 +416,34 @@ fn check() {
     t.wait(10);
     special(Key::Escape);
     assert!(api.get_view() == View::Main);
+
+    // The picture editor: 70 pixels in 304, so each is 4.34 large, and the picture is in the middle
+    fill(&t.app, "picture");
+    t.fit();
+    let at = Rc::new(RefCell::new(vec![]));
+    let pressed = at.clone();
+    api.on_cut_press(move |x, y, radius, keep| pressed.borrow_mut().push((x.round() as i32, y.round() as i32, radius > 2.0 && radius < 2.5, keep)));
+    t.shot(&std::env::temp_dir().join("retrack-picture.png").to_string_lossy());
+    took();
+    t.press(260., 292.);
+    t.hover(303.4, 292.);
+    t.send(WindowEvent::PointerReleased { position: LogicalPosition::new(303.4, 292.), button: PointerEventButton::Left });
+    let log = took();
+    assert_eq!((log.len(), log[0].starts_with("cut_drag 44.99") || log[0].starts_with("cut_drag 45"), log[1].as_str()), (2, true, "cut_release"), "{log:?}");
+    assert_eq!(at.borrow_mut().pop().unwrap(), (35, 35, true, false));
+    took();
+    t.click(126., 512.);
+    special(Key::Return);
+    assert_eq!(took(), ["cut_background", "cut_done"]);
+    for (key, name) in [(Key::Return, "cut_done"), (Key::Escape, "cut_cancel")] {
+        special(key);
+        assert_eq!(took(), [name]);
+    }
+    ctrl("z");
+    assert_eq!(took(), ["cut_undo"]);
+    api.set_view(View::Main);
+    t.fit();
+    took();
 
     // The compact bar: open, record, play, repeat or pause, clicker, settings, full view
     let tool = |i: usize| t.click(26.0 + 38.0 * i as f32, 52.0);

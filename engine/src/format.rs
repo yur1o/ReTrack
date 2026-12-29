@@ -1,4 +1,5 @@
-use crate::model::{Action, Button, Key, Macro, Step};
+use crate::model::{Action, Button, Key, Look, Macro, Step, Watch};
+use crate::look::Picture;
 use std::{
     fmt::Write as _,
     fs, io,
@@ -15,6 +16,9 @@ const MAX_BYTES: u64 = 512 << 20;
 /// Readable text file, ending in .retrack. Never leaves a half written file behind.
 pub fn save(path: &Path, m: &Macro) -> io::Result<()> {
     let text = to_text(m)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(error("This macro is too big to save."));
+    }
     // Reading it back proves the file will open again
     if parse(&text)? != *m {
         return Err(error("This macro cannot be saved without losing something."));
@@ -28,9 +32,18 @@ pub fn load(path: &Path) -> io::Result<Macro> {
 
 fn to_text(m: &Macro) -> io::Result<String> {
     let mut s = String::with_capacity(m.steps.len() * 16 + 256);
-    s.push_str("retrack 1\n# Microseconds to wait, then what to do. m is a mouse move, turn is a camera move.\n");
+    // Version 1 programs do not know the steps that wait for the screen
+    s.push_str(if m.watches() { "retrack 2\n" } else { "retrack 1\n" });
+    s.push_str("# Microseconds to wait, then what to do. m is a mouse move, turn is a camera move.\n");
     if let Some(t) = &m.target {
         let _ = writeln!(s, "window {}", serde_json::to_string(t)?);
+    }
+    for picture in &m.pictures {
+        s.push_str("picture ");
+        for byte in picture.encode()? {
+            s.extend([byte >> 4, byte & 15].map(|n| char::from_digit(n as u32, 16).unwrap()));
+        }
+        let _ = writeln!(s, " {}{}", picture.like, if picture.click { " click" } else { "" });
     }
     for step in &m.steps {
         let _ = write!(s, "{} ", step.wait);
@@ -51,6 +64,13 @@ fn to_text(m: &Macro) -> io::Result<String> {
                 key.vk,
                 if key.extended { " ext" } else { "" }
             ),
+            Action::Watch(Watch { look, limit, go_on }) => {
+                let _ = match look {
+                    Look::Color { x, y, rgb: [r, g, b] } => write!(s, "color {x} {y} {r:02x}{g:02x}{b:02x}"),
+                    Look::Picture(i) => write!(s, "picture {i}"),
+                };
+                writeln!(s, " {limit} {}", if go_on { "go" } else { "stop" })
+            }
         };
     }
     s.push_str("end\n");
@@ -61,7 +81,7 @@ fn parse(text: &str) -> io::Result<Macro> {
     let mut lines = text.lines().enumerate();
     let version = lines.next().and_then(|(_, l)| l.trim_end().strip_prefix("retrack "));
     match version {
-        Some("1") => {}
+        Some("1" | "2") => {}
         Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
             return Err(error("This macro was made by a newer version of ReTrack. Update ReTrack to open it."));
         }
@@ -86,9 +106,14 @@ fn parse(text: &str) -> io::Result<Macro> {
                 return Err(damaged(i + 1, "a second window"));
             }
             m.target = Some(serde_json::from_str(json).map_err(|_| damaged(i + 1, "the window is not readable"))?);
+        } else if let Some(rest) = line.strip_prefix("picture ") {
+            m.pictures.push(parse_picture(rest).ok_or_else(|| damaged(i + 1, "the picture is not readable"))?.into());
         } else {
             let step = parse_step(line).ok_or_else(|| damaged(i + 1, "this step is not readable"))?;
             total = add_time(total, step.wait).ok_or_else(|| damaged(i + 1, "the wait is too long"))?;
+            if matches!(step.action, Action::Watch(Watch { look: Look::Picture(n), .. }) if n >= m.pictures.len()) {
+                return Err(damaged(i + 1, "its picture is missing"));
+            }
             m.steps.push(step);
         }
     }
@@ -96,6 +121,20 @@ fn parse(text: &str) -> io::Result<Macro> {
         return Err(damaged(text.lines().count(), "the file is cut off here"));
     }
     Ok(m)
+}
+
+fn parse_picture(line: &str) -> Option<Picture> {
+    let mut words = line.split_ascii_whitespace();
+    let mut picture = Picture::decode(&from_hex(words.next()?)?)?;
+    if let Some(like) = words.next() {
+        picture.like = like.parse().ok().filter(|n| (1..=100).contains(n))?;
+    }
+    picture.click = match words.next() {
+        None => false,
+        Some("click") => true,
+        Some(_) => return None,
+    };
+    words.next().is_none().then_some(picture)
 }
 
 fn parse_step(line: &str) -> Option<Step> {
@@ -122,9 +161,30 @@ fn parse_step(line: &str) -> Option<Step> {
             };
             Action::Key { key: Key { scan, extended, vk }, down: word == "keydown" }
         }
+        "color" | "picture" => {
+            let look = if word == "color" {
+                let (x, y) = (number(words.next()?)?, number(words.next()?)?);
+                Look::Color { x, y, rgb: from_hex(words.next()?)?.try_into().ok()? }
+            } else {
+                Look::Picture(words.next()?.parse().ok()?)
+            };
+            let limit = words.next()?.parse().ok()?;
+            let go_on = match words.next()? {
+                "go" => true,
+                "stop" => false,
+                _ => return None,
+            };
+            Action::Watch(Watch { look, limit, go_on })
+        }
         _ => return None,
     };
     words.next().is_none().then_some(Step { wait, action })
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let bytes = s.as_bytes().chunks(2).map(|c| Some(digit(c[0])? << 4 | digit(*c.get(1)?)?));
+    bytes.collect()
 }
 
 fn button_name(b: Button) -> &'static str {
@@ -219,6 +279,14 @@ pub(crate) mod tests {
             actions.push(Action::Button { button, down: true });
             actions.push(Action::Button { button, down: false });
         }
+        for look in [Look::Color { x: -5, y: 6, rgb: [0, 171, 255] }, Look::Picture(1), Look::Picture(0)] {
+            actions.push(Action::Watch(Watch { look, limit: 60, go_on: look == Look::Picture(0) }));
+        }
+        // The second one with some pixels removed
+        let picture = |n: u8| {
+            let shot = crate::screenshot::Screenshot::new(3, 2, (0..18).map(|i| i * n).collect());
+            Picture { used: (0..6).map(|i| n == 3 || i % 2 == 0).collect(), shot, like: 70 + n, click: n == 3 }.into()
+        };
         Macro {
             steps: actions.into_iter().enumerate().map(|(i, action)| Step { wait: i as u64 * 1001, action }).collect(),
             target: Some(Target {
@@ -227,6 +295,7 @@ pub(crate) mod tests {
                 width: 800,
                 height: 599,
             }),
+            pictures: vec![picture(3), picture(14)],
         }
     }
 
@@ -234,7 +303,13 @@ pub(crate) mod tests {
     fn round_trip_and_replace() {
         let dir = temp("format");
         let path = dir.join("a.retrack");
-        for m in [Macro::default(), sample()] {
+        // Without new steps an older version can still open it
+        let mut old = sample();
+        old.steps.retain(|s| !matches!(s.action, Action::Watch(_)));
+        old.pictures.clear();
+        assert!(to_text(&old).unwrap().starts_with("retrack 1\n"));
+        assert!(to_text(&sample()).unwrap().starts_with("retrack 2\n"));
+        for m in [Macro::default(), old, sample()] {
             save(&path, &m).unwrap();
             assert_eq!(load(&path).unwrap(), m);
         }
@@ -263,13 +338,15 @@ pub(crate) mod tests {
         };
         fails("", "Line 1");
         fails("hello", "Line 1");
-        fails("retrack 2\nanything", "newer version");
+        fails("retrack 3\nanything", "newer version");
+        fails("retrack 2\npicture 89504\nend", "Line 2: the picture");
+        fails("retrack 2\n0 picture 0 60 stop\nend", "Line 2: its picture");
         fails("retrack 99999999999999999999", "newer version");
         fails("retrack 1\n5 m 1 2\n5 m 1", "Line 3");
         fails("retrack 1\n5 m 1 2\n", "Line 2: the file is cut off");
         fails("retrack 1\n5 m 1 2\nend\n5 m 1 2", "Line 4");
         fails("retrack 1\nwindow {\nend", "Line 2: the window");
-        for step in ["-1 m 1 1", "5 m 1 1 1", "5 m 1 9999999", "5 down side", "5 keydown 1 1 no", "5 keydown 70000 1", "5 jump", "99999999999999 m 1 1"] {
+        for step in ["-1 m 1 1", "5 m 1 1 1", "5 m 1 9999999", "5 down side", "5 keydown 1 1 no", "5 keydown 70000 1", "5 jump", "5 color 1 1 00ff 60 stop", "5 color 1 1 00ff00 60", "5 color 1 1 00ff00 60 no", "99999999999999 m 1 1"] {
             fails(&format!("retrack 1\n\n{step}\nend"), "Line 3");
         }
     }
@@ -307,7 +384,7 @@ pub(crate) mod tests {
         let dir = temp("format-speed");
         let path = dir.join("a.retrack");
         let steps = (0..100_000).map(|i| Step { wait: 1000 + i as u64 % 977, action: Action::Move { x: i % 1920, y: i % 1080 } });
-        let m = Macro { steps: steps.collect(), target: None };
+        let m = Macro { steps: steps.collect(), ..Default::default() };
         let t = std::time::Instant::now();
         save(&path, &m).unwrap();
         println!("save 100,000 steps: {:?}, {} bytes", t.elapsed(), fs::metadata(&path).unwrap().len());

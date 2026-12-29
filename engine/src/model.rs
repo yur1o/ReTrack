@@ -1,5 +1,7 @@
 //! The types every other part shares.
+use crate::look::Picture;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Button { Left, Right, Middle, X1, X2 }
@@ -23,6 +25,25 @@ pub enum Action {
     /// 120 is one notch. Positive is up, or right when sideways.
     Wheel { delta: i32, sideways: bool },
     Key { key: Key, down: bool },
+    /// Stands still until something is on the screen
+    Watch(Watch),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    pub look: Look,
+    /// Seconds before it gives up
+    pub limit: u32,
+    /// After giving up: true plays on, false stops the macro
+    pub go_on: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// This red, green and blue at this place, measured like Move
+    Color { x: i32, y: i32, rgb: [u8; 3] },
+    /// Place in the macro's list of pictures. It may be anywhere in the window.
+    Picture(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,12 +68,18 @@ pub struct Target {
 pub struct Macro {
     pub steps: Vec<Step>,
     pub target: Option<Target>,
+    /// What the steps wait for
+    pub pictures: Vec<Arc<Picture>>,
 }
 
 impl Macro {
-    /// Length in microseconds
+    /// Length in microseconds, without the time it waits for the screen
     pub fn duration(&self) -> u64 {
         self.steps.iter().map(|s| s.wait).sum()
+    }
+    /// True if it waits for something on the screen
+    pub fn watches(&self) -> bool {
+        self.steps.iter().any(|s| matches!(s.action, Action::Watch(_)))
     }
 }
 

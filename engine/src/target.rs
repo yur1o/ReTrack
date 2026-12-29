@@ -12,18 +12,26 @@ pub fn front() -> Option<Target> {
     (hwnd == unsafe { GetForegroundWindow() }).then(|| win::describe(hwnd))?
 }
 
-/// Screen position of the inside corner of the target's window, if it is open and not minimized
-pub fn origin(t: &Target) -> Option<(i32, i32)> {
+/// Screen position to a position as it is recorded: from the inside corner of the target's window, at the size it had.
+/// None if the window is not open or minimized.
+pub fn recorded(t: &Target, x: i32, y: i32) -> Option<(i32, i32)> {
     let _pixels = win::real_pixels();
-    win::place(win::find(t)?).map(|p| (p.x, p.y))
+    Some(recorded_at(t, win::place(win::find(t)?)?, x, y))
 }
 
-/// Brings the target's window to the front. False if it is not open.
+/// The same, when the window is at this place
+pub(crate) fn recorded_at(t: &Target, p: win::Place, x: i32, y: i32) -> (i32, i32) {
+    let axis = |v: i32, was: i32, is: i32| if was <= 0 || was == is { v } else { (v as f64 * was as f64 / is as f64).round() as i32 };
+    (axis(x - p.x, t.width, p.width), axis(y - p.y, t.height, p.height))
+}
+
+/// Brings the target's window to the front, at the size it was recorded. False if it is not open.
 pub fn focus(t: &Target) -> bool {
     let Some(hwnd) = win::find(t) else { return false };
     // Restoring a minimized window takes a moment
     for _ in 0..50 {
         if win::to_front(hwnd) {
+            win::restore_size(hwnd, t.width, t.height);
             break;
         }
         sleep(Duration::from_millis(10));
@@ -100,7 +108,7 @@ mod tests {
     #[test]
     fn unknown_programs_are_not_open() {
         let t = Target { exe: "no-such-program.exe".into(), title: String::new(), width: 1, height: 1 };
-        assert_eq!(origin(&t), None);
+        assert_eq!(recorded(&t, 0, 0), None);
         assert!(!focus(&t));
     }
 
@@ -119,7 +127,7 @@ mod tests {
     #[ignore]
     fn finds_the_front_window_again() {
         let t = front().expect("a normal window in front");
-        println!("{t:?} at {:?}", origin(&t));
-        assert!(origin(&t).is_some());
+        println!("{t:?} at {:?}", recorded(&t, 0, 0));
+        assert!(recorded(&t, 0, 0).is_some());
     }
 }

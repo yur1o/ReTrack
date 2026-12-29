@@ -58,6 +58,15 @@ pub fn no_focus(on: bool) {
     }
 }
 
+/// The window that has the keyboard
+pub fn front() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+pub fn to_front(window: isize) {
+    unsafe { SetForegroundWindow(window as HWND) };
+}
+
 /// Gives the keyboard to the window behind ours, so played keys do not land in our own window
 pub fn give_focus_away() {
     unsafe {

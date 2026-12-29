@@ -1,6 +1,10 @@
 use crate::format::MAX_TIME;
-use crate::model::{Action, Button, Key, Macro, Step};
-use std::{collections::HashMap, ops::Range};
+use crate::model::{Action, Button, Key, Look, Macro, Step, Watch};
+use crate::look::Picture;
+use std::{collections::HashMap, ops::Range, sync::Arc};
+
+/// Seconds a new step waits for something on the screen
+pub(crate) const GIVE_UP: u32 = 60;
 
 /// One line in the editor. A run of mouse moves is one line, and so is a click or key press with its release right after.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +25,7 @@ pub enum Kind {
     Click(Button), Press(Button), Release(Button),
     Tap(Key), KeyDown(Key), KeyUp(Key),
     Scroll { delta: i32, sideways: bool },
+    Watch(Watch),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,6 +64,7 @@ pub fn rows(m: &Macro) -> Vec<Row> {
                 Kind::Camera { dx, dy }
             }
             Action::Wheel { delta, sideways } => Kind::Scroll { delta, sideways },
+            Action::Watch(w) => Kind::Watch(w),
             Action::Button { button, down } => match quick_release(m, start, at) {
                 Some(end) => {
                     i = end + 1;
@@ -157,6 +163,31 @@ pub fn delete(m: &mut Macro, rows: &[Row]) {
         }
         !gone
     });
+    drop_unused_pictures(m);
+}
+
+fn drop_unused_pictures(m: &mut Macro) {
+    let old = std::mem::take(&mut m.pictures);
+    let mut place = vec![None; old.len()];
+    for s in &mut m.steps {
+        if let Action::Watch(Watch { look: Look::Picture(i), .. }) = &mut s.action {
+            if let Some(picture) = old.get(*i) {
+                *i = *place[*i].get_or_insert_with(|| {
+                    m.pictures.push(picture.clone());
+                    m.pictures.len() - 1
+                });
+            }
+        }
+    }
+}
+
+/// Changes the steps in these lines that wait for the screen
+pub fn change_watches(m: &mut Macro, rows: &[Row], f: impl Fn(&mut Watch)) {
+    for r in rows {
+        if let Some(Step { action: Action::Watch(w), .. }) = m.steps.get_mut(r.steps.start) {
+            f(w);
+        }
+    }
 }
 
 pub fn set_wait(m: &mut Macro, rows: &[Row], wait: u64) {
@@ -170,8 +201,9 @@ pub fn set_wait(m: &mut Macro, rows: &[Row], wait: u64) {
 /// Adds a click or key press before step index at (100 ms wait, 50 ms held)
 pub fn insert_click(m: &mut Macro, at: usize, x: i32, y: i32, b: Button) {
     insert(m, at, [
-        // Moves first, so the game sees the mouse there before the click
-        Step { wait: 0, action: Action::Move { x, y } },
+        // Roblox often ignores a click if the mouse jumped there and did not move again, so it lands next to it first
+        Step { wait: 0, action: Action::Move { x: x - 2, y: y - 2 } },
+        Step { wait: 30_000, action: Action::Move { x, y } },
         Step { wait: 100_000, action: Action::Button { button: b, down: true } },
         Step { wait: 50_000, action: Action::Button { button: b, down: false } },
     ]);
@@ -182,6 +214,19 @@ pub fn insert_key(m: &mut Macro, at: usize, key: Key) {
         Step { wait: 100_000, action: Action::Key { key, down: true } },
         Step { wait: 50_000, action: Action::Key { key, down: false } },
     ]);
+}
+
+pub fn insert_color(m: &mut Macro, at: usize, x: i32, y: i32, rgb: [u8; 3]) {
+    insert_watch(m, at, Look::Color { x, y, rgb });
+}
+
+pub fn insert_picture(m: &mut Macro, at: usize, picture: Picture) {
+    m.pictures.push(Arc::new(picture));
+    insert_watch(m, at, Look::Picture(m.pictures.len() - 1));
+}
+
+fn insert_watch(m: &mut Macro, at: usize, look: Look) {
+    insert(m, at, [Step { wait: 0, action: Action::Watch(Watch { look, limit: GIVE_UP, go_on: false }) }]);
 }
 
 fn insert<const N: usize>(m: &mut Macro, at: usize, steps: [Step; N]) {
@@ -262,7 +307,7 @@ mod tests {
     fn btn(down: bool) -> Action { Action::Button { button: L, down } }
     /// Waits in milliseconds
     fn mac(steps: &[(u64, Action)]) -> Macro {
-        Macro { steps: steps.iter().map(|&(ms, action)| Step { wait: ms * 1000, action }).collect(), target: None }
+        Macro { steps: steps.iter().map(|&(ms, action)| Step { wait: ms * 1000, action }).collect(), ..Default::default() }
     }
     fn kinds(m: &Macro) -> Vec<Kind> { rows(m).into_iter().map(|r| r.kind).collect() }
 
@@ -450,7 +495,29 @@ mod tests {
         let r = rows(&m);
         assert_eq!((r[1].wait, r[1].length), (100_000, 50_000));
         set_wait(&mut m, &r[1..2], 7);
-        assert_eq!(m.steps[2].wait, 7);
+        assert_eq!(m.steps[3].wait, 7);
+    }
+
+    #[test]
+    fn waiting_steps() {
+        let picture = |n: u8| Picture::from(crate::screenshot::Screenshot::new(1, 1, vec![n; 3]));
+        let mut m = mac(&[(1, btn(true)), (1, btn(false))]);
+        insert_color(&mut m, 1, 5, 6, [1, 2, 3]);
+        insert_picture(&mut m, 9, picture(7));
+        insert_picture(&mut m, 9, picture(8));
+        // A press and its release are not one line with a wait between them
+        let r = rows(&m);
+        assert_eq!(r.len(), 5);
+        change_watches(&mut m, &r[..2], |w| (w.limit, w.go_on) = (5, true));
+        let look = Look::Color { x: 5, y: 6, rgb: [1, 2, 3] };
+        assert_eq!(m.steps[1].action, Action::Watch(Watch { look, limit: 5, go_on: true }));
+        // Only the picture that is still used stays
+        delete(&mut m, &r[3..4]);
+        assert_eq!(m.pictures, [Arc::new(picture(8))]);
+        assert!(matches!(m.steps[3].action, Action::Watch(Watch { look: Look::Picture(0), limit: 60, go_on: false })));
+        let mut small = m.clone();
+        simplify(&mut small);
+        assert_eq!(small, m);
     }
 
     /// Run with: test --release -p engine speed -- --nocapture

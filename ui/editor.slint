@@ -1,5 +1,5 @@
 import { T, Icons } from "theme.slint";
-import { Card, Txt, Title, Cap, Btn, IconBtn, Icon, NumField, ListView } from "controls.slint";
+import { Card, Txt, Title, Cap, Btn, IconBtn, Icon, NumField, Segmented, ListView, CutPicture } from "controls.slint";
 import { Api, Mode, View, StepKind, StepRow } from "api.slint";
 import { Memory } from "main.slint";
 
@@ -34,15 +34,37 @@ component Step inherits Rectangle {
         padding-left: 12px;
         padding-right: 12px;
         spacing: 12px;
-        Icon {
+        if root.step.kind == StepKind.color: Rectangle {
+            width: 16px;
+            Rectangle {
+                height: 16px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: T.text.with-alpha(0.4);
+                background: root.step.color;
+            }
+        }
+        if root.step.kind != StepKind.color: Icon {
             source: root.step.kind == StepKind.click ? Icons.click
                 : root.step.kind == StepKind.key ? Icons.key
                 : root.step.kind == StepKind.scroll ? Icons.scroll
+                : root.step.kind == StepKind.picture ? Icons.picture
+                : root.step.kind == StepKind.wait ? Icons.wait
                 : root.step.kind == StepKind.camera ? Icons.camera : Icons.move;
             ink: root.step.selected ? T.text : T.muted;
         }
         Txt { width: 152px; text: root.step.title; }
         Cap { horizontal-stretch: 1; text: root.step.detail; }
+        if root.step.kind == StepKind.picture: Rectangle {
+            width: 72px;
+            property <float> zoom: min(72 / max(1, root.step.picture.width), 28 / max(1, root.step.picture.height));
+            CutPicture {
+                x: parent.width - self.width;
+                width: root.step.picture.width * parent.zoom * 1px;
+                height: root.step.picture.height * parent.zoom * 1px;
+                source: root.step.picture;
+            }
+        }
         Cap { text: root.step.wait; color: T.soft; min-width: self.preferred-width; }
     }
 }
@@ -51,6 +73,8 @@ export component Editor inherits Card {
     property <bool> idle: Api.mode == Mode.idle && Api.adding == 0;
     // Set by the window, which sees the keys first
     in property <bool> by-keyboard;
+    // The rows below the list take their room from it, so the window keeps its size
+    property <length> list-room: Api.adding != 0 ? 424px : Api.has-watch ? 320px : 372px;
 
     HorizontalLayout {
         IconBtn {
@@ -82,6 +106,7 @@ export component Editor inherits Card {
 
     if Api.rows.length > 0: VerticalLayout {
         spacing: 4px;
+        padding-bottom: root.list-room - list.height;
         HorizontalLayout {
             padding-left: 12px;
             padding-right: 12px;
@@ -89,7 +114,8 @@ export component Editor inherits Card {
             Cap { text: "Wait before"; }
         }
         list := ListView {
-            height: 400px;
+            // Whole rows only
+            height: floor(root.list-room / 40px) * 40px;
             accessible-label: "Steps";
             property <int> at: Memory.row;
             init => { self.ensure-row-visible(self.at, ScrollBehavior.instant); }
@@ -106,7 +132,7 @@ export component Editor inherits Card {
         }
     }
     if Api.rows.length == 0: Rectangle {
-        height: 420px;
+        height: root.list-room + 20px;
         VerticalLayout {
             alignment: center;
             spacing: 4px;
@@ -157,11 +183,67 @@ export component Editor inherits Card {
             clicked => { Api.add-key(); }
         }
     }
+    if Api.adding == 0: HorizontalLayout {
+        spacing: 8px;
+        if Api.picture-selected: Btn {
+            text: "Edit picture";
+            enabled: root.idle;
+            clicked => { Api.edit-picture(); }
+        }
+        Cap { text: "Wait for"; color: T.soft; horizontal-stretch: 1; horizontal-alignment: Api.picture-selected ? right : left; }
+        Btn {
+            text: "Color";
+            accessible-label: "Add a wait for a color";
+            enabled: root.idle;
+            clicked => { Api.add-watch(false); }
+        }
+        Btn {
+            text: "Picture";
+            accessible-label: "Add a wait for a picture";
+            enabled: root.idle;
+            clicked => { Api.add-watch(true); }
+        }
+    }
+    if Api.adding == 0 && Api.has-watch: HorizontalLayout {
+        property <bool> on: root.idle && Api.watch-selected;
+        spacing: 8px;
+        Cap { text: "Give up after"; color: T.soft; min-width: self.preferred-width; }
+        NumField {
+            width: 88px;
+            label: "Give up after, in seconds";
+            suffix: "s";
+            low: 1;
+            high: 86400;
+            value: Api.give-up;
+            enabled: parent.on;
+            set(v) => { Api.give-up = v; }
+            accepted => { Api.set-give-up(Api.give-up); }
+        }
+        Btn {
+            text: "Set";
+            accessible-label: "Set when to give up";
+            enabled: parent.on;
+            clicked => { Api.set-give-up(Api.give-up); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Segmented {
+            label: "After giving up";
+            options: ["Then stop", "Then go on"];
+            value: Api.go-on ? 1 : 0;
+            enabled: parent.on;
+            picked(i) => {
+                Api.go-on = i == 1;
+                Api.set-go-on(i == 1);
+            }
+        }
+    }
     if Api.adding != 0: HorizontalLayout {
         spacing: 12px;
         Txt {
             horizontal-stretch: 1;
-            text: Api.adding == 1 ? "Click where the new step should click" : "Press the key to add";
+            text: Api.adding == 1 ? "Click where the new step should click"
+                : Api.adding == 2 ? "Press the key to add"
+                : Api.adding == 3 ? "Click the color on the screen" : "Drag over the picture on the screen";
             color: T.accent-ink;
         }
         Btn {
@@ -169,8 +251,10 @@ export component Editor inherits Card {
             clicked => {
                 if (Api.adding == 1) {
                     Api.add-click();
-                } else {
+                } else if (Api.adding == 2) {
                     Api.add-key();
+                } else {
+                    Api.add-watch(Api.adding == 4);
                 }
             }
         }

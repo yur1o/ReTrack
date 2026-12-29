@@ -1,14 +1,23 @@
 // Everything the window and the Rust code share.
 export enum Mode { idle, recording, playing, paused, clicking }
-export enum View { main, editor, settings }
-export enum StepKind { move, camera, click, key, scroll }
+export enum View { main, editor, settings, picture }
+export enum StepKind { move, camera, click, key, scroll, color, picture, wait }
 
 export struct MacroItem {
     name: string,
     length: string,
     steps: string,
 }
-export struct StepRow { kind: StepKind, title: string, detail: string, wait: string, selected: bool }
+export struct StepRow {
+    kind: StepKind,
+    title: string,
+    detail: string,
+    wait: string,
+    selected: bool,
+    // What it waits for
+    color: color,
+    picture: image,
+}
 export struct HotkeyRow { label: string, key: string, listening: bool, taken: bool }
 
 export global Api {
@@ -58,7 +67,7 @@ export global Api {
     // Editor
     in property <[StepRow]> rows;
     in property <int> selected-rows;
-    in property <int> adding;               // 0 nothing, 1 waiting for a click, 2 waiting for a key
+    in property <int> adding;               // 0 nothing, 1 waiting for a click, 2 for a key, 3 for a color, 4 for a picture
     in property <bool> can-undo;
     in property <bool> can-redo;
     callback row-clicked(int, bool, bool);  // row, shift held, ctrl held
@@ -67,6 +76,32 @@ export global Api {
     callback set-wait(int);                 // milliseconds, for the selected rows
     callback add-click();
     callback add-key();
+    callback add-watch(bool);               // true for a picture, false for a color
+    // Steps that wait for the screen
+    in property <bool> has-watch;
+    in property <bool> watch-selected;
+    in-out property <int> give-up: 60;        // seconds
+    in-out property <bool> go-on;           // after giving up
+    callback set-give-up(int);              // both for the selected rows
+    callback set-go-on(bool);
+    in property <bool> picture-selected;
+    callback edit-picture();
+
+    // Picture editor. Positions are in pixels of the picture.
+    in property <image> cut-image;
+    in property <string> cut-problem;
+    in property <bool> cut-can-undo;
+    in-out property <int> cut-reach: 8;     // color range of a click
+    in-out property <int> cut-like: 85;     // percent that must be the same
+    in-out property <bool> cut-click;       // click it when it is found
+    callback cut-press(float, float, float, bool); // x, y, radius for rubbing, true brings back
+    callback cut-drag(float, float);
+    callback cut-release();
+    callback cut-background();
+    callback cut-reset();
+    callback cut-undo();
+    callback cut-done();
+    callback cut-cancel();
     callback undo();
     callback redo();
 
@@ -81,7 +116,7 @@ export global Api {
     callback toggle-clicker();
 
     // Settings
-    in property <[HotkeyRow]> hotkeys;      // record, play, pause, auto clicker
+    in property <[HotkeyRow]> hotkeys;      // record, play, pause, auto clicker, add a wait
     callback change-hotkey(int);            // starts or cancels listening
     callback reset-hotkeys();
     in-out property <bool> strip-while-running;

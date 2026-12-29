@@ -1,13 +1,23 @@
 use crate::{format::write_safely, model::Hotkey};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
 use std::{fs, io, path::Path};
+
+pub const HOTKEYS: usize = 5;
+
+/// A file from before a hotkey was added has fewer
+fn read_hotkeys<'de, D: Deserializer<'de>>(from: D) -> Result<[Option<Hotkey>; HOTKEYS], D::Error> {
+    let mut list = Vec::<Option<Hotkey>>::deserialize(from)?;
+    list.extend(Settings::default().hotkeys.into_iter().skip(list.len()));
+    list.try_into().map_err(|_| D::Error::custom("too many hotkeys"))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Record, play or stop, pause, auto clicker
-    pub hotkeys: [Option<Hotkey>; 4],
+    /// Record, play or stop, pause, auto clicker, add a wait while recording
+    #[serde(deserialize_with = "read_hotkeys")]
+    pub hotkeys: [Option<Hotkey>; HOTKEYS],
     pub follow_window: bool,
     /// Shrink to the strip while something runs
     pub strip: bool,
@@ -38,7 +48,7 @@ impl Default for Settings {
     fn default() -> Self {
         let f = |vk| Some(Hotkey { vk, ctrl: false, alt: false, shift: false });
         Settings {
-            hotkeys: [f(0x71), f(0x72), f(0x73), f(0x77)], // F2 F3 F4 F8
+            hotkeys: [f(0x71), f(0x72), f(0x73), f(0x77), f(0x75)], // F2 F3 F4 F8 F6
             follow_window: true, strip: true, on_top: true, compact: false,
             repeat: 0, repeat_times: 10, repeat_minutes: 30, speed: 1.0,
             click_ms: 100, click_right: false, click_at: None, click_fixed: false,
@@ -156,7 +166,16 @@ mod tests {
         s.hotkeys[2] = None;
         s.save(&path).unwrap();
         let got = Settings::load(&path).unwrap().hotkeys;
-        assert_eq!(got, [s.hotkeys[0], s.hotkeys[1], None, None]);
+        assert_eq!(got, [s.hotkeys[0], s.hotkeys[1], None, None, s.hotkeys[4]]);
+
+        // From version 0.1.0, once with F6 already in use
+        let f = |vk| Some(Hotkey { vk, ctrl: false, alt: false, shift: false });
+        for (keys, added) in [([f(0x71), f(0x7a), None, f(0x77)], f(0x75)), ([f(0x75), f(0x72), None, f(0x77)], None)] {
+            fs::write(&path, format!(r#"{{"hotkeys": {}, "webhook": "w"}}"#, serde_json::to_string(&keys).unwrap())).unwrap();
+            let got = Settings::load(&path).unwrap();
+            assert_eq!((got.hotkeys, got.webhook.as_str()), ([keys[0], keys[1], keys[2], keys[3], added], "w"));
+        }
+        assert!(!dir.join("settings.damaged.json").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
