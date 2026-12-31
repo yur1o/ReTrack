@@ -9,11 +9,13 @@ export component Strip inherits Rectangle {
     property <bool> clicking: Api.mode == Mode.clicking;
     in property <string> state;
     in property <color> ink;
+    // A long error needs more lines
+    property <bool> tall: Api.notice != "" && Api.notice-is-error;
     width: 440px;
-    height: 72px;
+    height: root.tall ? max(72px, l.preferred-height) : 72px;
     DragArea { }
 
-    HorizontalLayout {
+    l := HorizontalLayout {
         padding-left: 16px;
         padding-right: 12px;
         padding-top: 16px;
@@ -43,12 +45,19 @@ export component Strip inherits Rectangle {
                     font-size: 16px;
                 }
             }
-            HorizontalLayout {
+            if root.tall: Text {
+                min-width: 0px;
+                text: Api.notice;
+                font-size: 12px;
+                color: T.red;
+                wrap: word-wrap;
+            }
+            if !root.tall: HorizontalLayout {
                 spacing: 8px;
                 Cap {
                     horizontal-stretch: Api.notice == "" ? 0 : 1;
                     text: Api.notice == "" ? root.state : Api.notice;
-                    color: Api.notice == "" ? root.ink : Api.notice-is-error ? T.red : T.soft;
+                    color: Api.notice == "" ? root.ink : T.soft;
                     min-width: Api.notice == "" ? self.preferred-width : 0px;
                 }
                 if Api.notice == "": Cap {

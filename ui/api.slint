@@ -132,6 +132,8 @@ export global Api {
     // Window
     callback drag();
     callback resized();
+    callback view-changed();
+    in property <length> room: 10000px;     // free height of the screen
     callback minimize();
     callback close();
 }

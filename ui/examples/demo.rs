@@ -517,6 +517,199 @@ fn window_works() {
     check();
 }
 
+#[test]
+fn a_small_screen_scrolls() {
+    let t = Test::new();
+    fill(&t.app, "settings");
+    let api = t.app.global::<Api>();
+    t.fit();
+    let whole = t.app.get_fit_height();
+    api.set_room(600.);
+    t.wait(50);
+    t.fit();
+    assert_eq!(t.app.get_fit_height(), 600.);
+    assert!(whole > 600.);
+    for _ in 0..20 {
+        t.send(WindowEvent::PointerScrolled { position: LogicalPosition::new(260., 560.), delta_x: 0., delta_y: -60. });
+        t.wait(20);
+    }
+    t.shot(&std::env::temp_dir().join("retrack-scrolled.png").to_string_lossy());
+    // Done is in its place above the bottom
+    t.click(466., 600. - 44.);
+    assert!(api.get_view() == View::Main);
+}
+
+#[test]
+fn the_wheel_over_a_list_reaches_the_rest_of_the_page() {
+    let t = Test::new();
+    fill(&t.app, "editor-big");
+    let api = t.app.global::<Api>();
+    api.set_room(400.);
+    t.wait(50);
+    t.fit();
+    api.set_rows(list((0..24).map(|i| StepRow { title: i.to_string().into(), ..Default::default() }).collect::<Vec<_>>()));
+    let clicked = Rc::new(Cell::new(0));
+    let count = clicked.clone();
+    api.on_add_click(move || count.set(count.get() + 1));
+    let wheel = |delta_y| {
+        for _ in 0..40 {
+            t.send(WindowEvent::PointerScrolled { position: LogicalPosition::new(200., 300.), delta_x: 0., delta_y });
+            t.wait(250);
+        }
+    };
+    wheel(-60.);
+    t.shot(&std::env::temp_dir().join("retrack-wheel.png").to_string_lossy());
+    // 268 further down than in a high window
+    t.click(344., 556. - 268.);
+    assert_eq!(clicked.get(), 1);
+    wheel(60.);
+    t.click(344., 556. - 268.);
+    assert_eq!(clicked.get(), 1, "back at the top");
+}
+
+#[test]
+fn the_wheel_also_works_while_the_rows_are_off() {
+    let t = Test::new();
+    fill(&t.app, "editor-adding");
+    let api = t.app.global::<Api>();
+    api.set_adding(1);
+    api.set_room(400.);
+    t.wait(50);
+    t.fit();
+    let cancelled = Rc::new(Cell::new(false));
+    let seen = cancelled.clone();
+    api.on_add_click(move || seen.set(true));
+    for _ in 0..40 {
+        t.send(WindowEvent::PointerScrolled { position: LogicalPosition::new(200., 300.), delta_x: 0., delta_y: -60. });
+        t.wait(50);
+    }
+    t.shot(&std::env::temp_dir().join("retrack-off.png").to_string_lossy());
+    for y in (200..360).step_by(20) {
+        t.click(440., y as f32);
+    }
+    assert!(cancelled.get());
+}
+
+#[test]
+fn the_page_starts_at_the_top_again() {
+    let t = Test::new();
+    fill(&t.app, "settings");
+    let api = t.app.global::<Api>();
+    let top = |name: &str| {
+        t.wait(700);
+        t.fit();
+        let file = std::env::temp_dir().join(format!("retrack-top-{name}.png")).to_string_lossy().into_owned();
+        t.shot(&file);
+        std::fs::read(file).unwrap()
+    };
+    let down = || for _ in 0..20 {
+        t.send(WindowEvent::PointerScrolled { position: LogicalPosition::new(10., 300.), delta_x: 0., delta_y: -60. });
+        t.wait(100);
+    };
+    let whole = top("whole");
+    api.set_room(400.);
+    let start = top("start");
+    down();
+    assert!(top("down") != start);
+    // Through the strip and back
+    api.set_strip(true);
+    t.fit();
+    t.shot(&std::env::temp_dir().join("retrack-top-between.png").to_string_lossy());
+    api.set_strip(false);
+    assert!(top("strip") == start);
+    // To a larger screen
+    down();
+    api.set_room(10000.);
+    assert!(top("large") == whole);
+}
+
+#[test]
+fn a_long_word_does_not_push_the_page_away() {
+    let t = Test::new();
+    fill(&t.app, "idle");
+    let api = t.app.global::<Api>();
+    api.set_notice(format!("Imported {}.", "long_name_".repeat(14)).into());
+    t.wait(50);
+    t.fit();
+    let recorded = Rc::new(Cell::new(false));
+    let seen = recorded.clone();
+    api.on_record(move || seen.set(true));
+    t.shot(&std::env::temp_dir().join("retrack-word.png").to_string_lossy());
+    let more = t.app.get_fit_height() - 656.;
+    t.click(60., 158. + more);
+    assert!(recorded.get() && more > 60.);
+}
+
+#[test]
+fn tab_shows_the_whole_button() {
+    let t = Test::new();
+    fill(&t.app, "editor-wait");
+    t.app.global::<Api>().set_room(400.);
+    t.wait(50);
+    t.fit();
+    for n in 1..=16 {
+        t.key(&SharedString::from(Key::Tab));
+        t.wait(600);
+        if n >= 9 {
+            t.shot(&std::env::temp_dir().join(format!("retrack-tab-{n}.png")).to_string_lossy());
+        }
+    }
+}
+
+#[test]
+fn a_long_error_fits_in_the_strip() {
+    let t = Test::new();
+    fill(&t.app, "strip-error");
+    t.fit();
+    assert!(t.app.get_fit_height() > 72.);
+    t.shot(&std::env::temp_dir().join("retrack-strip.png").to_string_lossy());
+    t.app.global::<Api>().set_notice("Short.".into());
+    t.fit();
+    assert_eq!(t.app.get_fit_height(), 72.);
+}
+
+#[test]
+fn leaving_a_view_is_told() {
+    let t = Test::new();
+    let left = Rc::new(Cell::new(0));
+    let api = t.app.global::<Api>();
+    fill(&t.app, "settings");
+    t.fit();
+    t.wait(50);
+    let count = left.clone();
+    api.on_view_changed(move || count.set(count.get() + 1));
+    t.click(466., t.app.get_fit_height() - 44.);
+    t.wait(50);
+    assert!(api.get_view() == View::Main && left.get() == 1);
+}
+
+#[test]
+fn rows_that_change_are_not_mixed_up() {
+    let t = Test::new();
+    let api = t.app.global::<Api>();
+    fill(&t.app, "idle");
+    t.fit();
+    // The file is gone, so select does nothing here
+    t.hover(300., 456.);
+    t.wait(50);
+    t.click(396., 456.);
+    assert!(api.get_view() == View::Main, "opened another macro");
+    let renamed = Rc::new(Cell::new(false));
+    let seen = renamed.clone();
+    api.on_rename(move |_, _| seen.set(true));
+    t.hover(300., 376.);
+    t.click(428., 376.);
+    t.typed("Z");
+    let mut items: Vec<MacroItem> = api.get_macros().iter().collect();
+    items.insert(0, MacroItem { name: "Macro".into(), ..Default::default() });
+    api.set_macros(list(items));
+    t.wait(50);
+    t.fit();
+    t.typed("Z");
+    t.key(&SharedString::from(Key::Return));
+    assert!(!renamed.get(), "renamed the new macro");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let state = args.first().map_or("idle", |s| s);

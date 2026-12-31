@@ -1,7 +1,7 @@
 import "./fonts/Montserrat-Medium.ttf";
 import "./fonts/Montserrat-SemiBold.ttf";
 import { T, Icons } from "theme.slint";
-import { Title, Cap, IconBtn, DragArea } from "controls.slint";
+import { Title, Cap, IconBtn, DragArea, Page } from "controls.slint";
 import { Api, Mode, View, StepKind, MacroItem, StepRow, HotkeyRow } from "api.slint";
 import { Main, Memory } from "main.slint";
 import { Editor } from "editor.slint";
@@ -29,6 +29,8 @@ component Notice inherits Rectangle {
             padding-top: 8px;
             padding-bottom: 8px;
             Text {
+                // Long words wrap too
+                min-width: 0px;
                 text: Api.notice;
                 font-size: 12px;
                 color: Api.notice-is-error ? T.red : T.text;
@@ -164,12 +166,12 @@ component Full inherits FocusScope {
     }
 
     l := VerticalLayout {
-        padding: 24px;
         padding-top: 12px;
         spacing: 12px;
         HorizontalLayout {
             height: 40px;
-            padding-right: -12px;
+            padding-left: 24px;
+            padding-right: 12px;
             Rectangle {
                 horizontal-stretch: 1;
                 DragArea { }
@@ -229,11 +231,48 @@ component Full inherits FocusScope {
                 clicked => { Api.close(); }
             }
         }
-        if Api.notice != "": Notice { }
-        if Api.view == View.main: Main { }
-        if Api.view == View.editor: Editor { by-keyboard: root.by-keyboard; }
-        if Api.view == View.settings: Settings { }
-        if Api.view == View.picture: PictureEditor { }
+        // Scrolls on a screen that is too small for it. The 64 are the title above.
+        page := Rectangle {
+            property <length> hidden: max(0px, content.preferred-height - self.height);
+            changed hidden => {
+                Page.hidden = self.hidden;
+                Page.y = max(-self.hidden, Page.y);
+            }
+            init => {
+                Page.hidden = self.hidden;
+                Page.y = 0px;
+            }
+            property <string> notice: Api.notice;
+            property <View> view: Api.view;
+            changed notice => { flick.content-y = 0px; }
+            changed view => { flick.content-y = 0px; }
+            height: min(content.preferred-height, max(200px, Api.room - 64px));
+            flick := Flickable {
+                mouse-drag-pan-enabled: false;
+                content-y <=> Page.y;
+                content-height: content.preferred-height;
+                content := VerticalLayout {
+                    width: 520px;
+                    height: self.preferred-height;
+                    padding: 24px;
+                    padding-top: 0px;
+                    spacing: 12px;
+                    if Api.notice != "": Notice { }
+                    if Api.view == View.main: Main { }
+                    if Api.view == View.editor: Editor { by-keyboard: root.by-keyboard; }
+                    if Api.view == View.settings: Settings { }
+                    if Api.view == View.picture: PictureEditor { }
+                }
+            }
+            if page.hidden > 0px: Rectangle {
+                x: page.width - 8px;
+                y: (page.height - self.height) * (-flick.content-y / page.hidden);
+                width: 4px;
+                height: max(32px, page.height * (page.height / content.preferred-height));
+                border-radius: 2px;
+                background: T.raised-hover;
+            }
+        }
     }
 }
 
@@ -259,6 +298,9 @@ export component App inherits Window {
     // The height this view asks for
     out property <length> fit-height: l.preferred-height;
     changed fit-height => { Api.resized(); }
+    property <View> view: Api.view;
+    changed view => { Api.view-changed(); }
+    changed small => { Api.view-changed(); }
 
     l := VerticalLayout {
         if Api.strip: Strip {

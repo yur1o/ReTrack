@@ -75,6 +75,10 @@ fn click(o: ClickOptions) -> bool {
     if win::is_ours(win::window_at(x, y)) {
         return false;
     }
+    // Windows would click at the nearest edge instead
+    if o.at.is_some() && !win::on_a_monitor(x, y) {
+        return false;
+    }
     let press = |down| win::input(Action::Button { button: o.button, down });
     match o.at {
         Some(_) => win::send(&[win::input(Action::Move { x, y }), press(true), press(false)]),

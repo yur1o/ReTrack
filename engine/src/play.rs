@@ -5,6 +5,7 @@ use crate::{
     target::{recorded_at, win},
 };
 use std::{
+    cell::OnceCell,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -115,8 +116,9 @@ impl Player {
                 sleeper: win::Sleeper::new(),
                 window: None,
                 held: Vec::new(),
+                nowhere: Nowhere::default(),
                 cursor: None,
-                pictures: m.pictures.iter().map(|p| Finder::with_sizes(p)).collect(),
+                pictures: m.pictures.iter().map(|_| OnceCell::new()).collect(),
             };
             let end = run.play(o.repeat).err().unwrap_or(End::Finished);
             run.release();
@@ -203,6 +205,36 @@ struct Window {
     looked: Option<Instant>,
 }
 
+/// Clicks at a place that is on no screen are left out, because Windows would do them at the nearest edge
+#[derive(Default)]
+struct Nowhere {
+    now: bool,
+    /// Their release is left out too
+    pressed: Vec<Button>,
+}
+
+impl Nowhere {
+    fn leaves_out(&mut self, action: Action) -> bool {
+        match action {
+            Action::Button { button, down } => {
+                let before = self.pressed.len();
+                self.pressed.retain(|b| *b != button);
+                if down && self.now {
+                    self.pressed.push(button);
+                }
+                if down { self.now } else { self.pressed.len() < before }
+            }
+            Action::Wheel { .. } => self.now,
+            // Goes on from the edge, unless it turns the camera with a press that was left out
+            Action::MoveBy { dx, dy } if (dx, dy) != (0, 0) && self.pressed.is_empty() => {
+                self.now = false;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 struct Run<'a> {
     m: &'a Macro,
     shared: &'a Shared,
@@ -211,10 +243,11 @@ struct Run<'a> {
     sleeper: win::Sleeper,
     window: Option<Window>,
     held: Vec<Action>,
+    nowhere: Nowhere,
     /// Last Move, to put the cursor back after a pause
     cursor: Option<Action>,
-    /// None for a plain one, which cannot be found
-    pictures: Vec<Option<Finder>>,
+    /// Made at the first look, because that takes long for a large one. None for a plain one, which cannot be found.
+    pictures: Vec<OnceCell<Option<Finder>>>,
 }
 
 impl Run<'_> {
@@ -261,8 +294,10 @@ impl Run<'_> {
         let limit = Duration::from_secs(w.limit as u64);
         let result = loop {
             let look = Instant::now();
-            if let Some(at) = self.sees(w.look) {
-                break if self.clicks(w.look) { self.click(at) } else { Ok(()) };
+            let clicks = self.clicks(w.look);
+            // Our own window is not in the picture, but it would get the click
+            if let Some(at) = self.sees(w.look).filter(|at| !clicks || !win::is_ours(win::window_at(at.0, at.1))) {
+                break if clicks { self.click(at) } else { Ok(()) };
             }
             let left = limit.saturating_sub(now(self.shared).saturating_sub(began));
             if left.is_zero() {
@@ -312,12 +347,14 @@ impl Run<'_> {
         match look {
             Look::Color { x, y, rgb } => {
                 let (x, y) = self.on_screen(x, y);
-                screenshot::copy(win::Place { x, y, width: 1, height: 1 }).is_ok_and(|s| same_color(s.rgb(0, 0), rgb)).then_some((x, y))
+                // Outside every screen Windows gives black
+                let there = win::on_a_monitor(x, y);
+                (there && screenshot::copy(win::Place { x, y, width: 1, height: 1 }).is_ok_and(|s| same_color(s.rgb(0, 0), rgb))).then_some((x, y))
             }
             // shortcut: only up to about 12% smaller or larger, add sizes in look.rs if games need more
             Look::Picture(i) => {
                 let place = self.window.as_ref().map_or_else(win::screen, |w| w.place);
-                let Some(Some(finder)) = self.pictures.get(i) else { return None };
+                let finder = self.pictures.get(i)?.get_or_init(|| Finder::with_sizes(&self.m.pictures[i])).as_ref()?;
                 let stop = &self.shared.stop;
                 let (x, y) = finder.spot(&screenshot::copy(place).ok()?, || stop.load(SeqCst))?;
                 Some((place.x + x as i32, place.y + y as i32))
@@ -422,12 +459,16 @@ impl Run<'_> {
     }
 
     fn act(&mut self, action: Action) -> Result<(), End> {
+        if self.nowhere.leaves_out(action) {
+            return Ok(());
+        }
         track(&mut self.held, action);
         let mut on_screen = action;
         match action {
             Action::Move { x, y } => {
                 self.cursor = Some(action);
                 let (x, y) = self.on_screen(x, y);
+                self.nowhere.now = !win::near_a_monitor(x, y);
                 on_screen = Action::Move { x, y };
             }
             // With the cursor locked by the game there is no position to go back to
@@ -468,7 +509,7 @@ impl Drop for Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::Step, target::{self, win::testing::*}};
+    use crate::{model::Step, screenshot::Screenshot, target::{self, win::testing::*}};
     use std::sync::{OnceLock, mpsc};
     use windows_sys::Win32::{System::Threading::GetCurrentThread, UI::WindowsAndMessaging::*};
 
@@ -502,6 +543,23 @@ mod tests {
         assert_eq!(to_screen(10, 20, (1600, 900), place), (-490, 50));
         assert_eq!(to_screen(10, -15, (800, 450), place), (-480, 0));
         assert_eq!(to_screen(10, 20, (0, 0), place), (-490, 50));
+    }
+
+    #[test]
+    fn clicks_outside_every_screen_are_left_out() {
+        let press = |button, down| Action::Button { button, down };
+        let mut n = Nowhere::default();
+        // Pressed on the screen, so it must be let go outside
+        assert!(!n.leaves_out(press(Button::Left, true)));
+        n.now = true;
+        assert!(!n.leaves_out(press(Button::Left, false)));
+        // The other way round
+        assert!(n.leaves_out(press(Button::Left, true)) && n.leaves_out(Action::Wheel { delta: 120, sideways: false }));
+        assert!(!n.leaves_out(key(F13, true)) && !n.leaves_out(press(Button::Right, false)));
+        assert!(!n.leaves_out(Action::MoveBy { dx: 5, dy: 0 }) && n.leaves_out(press(Button::Middle, true)));
+        n.now = false;
+        assert!(n.leaves_out(press(Button::Middle, false)) && n.leaves_out(press(Button::Left, false)));
+        assert!(!n.leaves_out(press(Button::Left, true)) && !n.leaves_out(press(Button::Left, false)));
     }
 
     #[test]
@@ -634,6 +692,18 @@ mod tests {
 
     fn watch(look: Look, limit: u32, go_on: bool) -> Action {
         Action::Watch(Watch { look, limit, go_on })
+    }
+
+    #[test]
+    fn stops_at_once_with_large_pictures() {
+        let shot = Screenshot::new(1000, 1000, (0..1_000_000).flat_map(|i| [if (i % 1000 / 6 + i / 5000) % 2 == 0 { 230 } else { 30 }; 3]).collect());
+        let steps = (0..5).map(|i| Step { wait: 60_000_000, action: watch(Look::Picture(i), 5, false) }).collect();
+        let m = Macro { steps, pictures: vec![Arc::new(shot.into()); 5], target: None };
+        let (player, end) = play(Arc::new(m), options(Repeat::Once));
+        let start = Instant::now();
+        player.stop();
+        assert!(start.elapsed() < ms(500), "{:?}", start.elapsed());
+        assert_eq!(end.recv().unwrap().0, End::Stopped);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use engine::hotkeys::{self, Hotkeys};
 use engine::library::{Entry, Library};
 use engine::cutout::Cutout;
 use engine::look::{Finder, Picture};
-use engine::model::{Action, Button, Look, Macro, Watch};
+use engine::model::{Button, Look, Macro, Watch};
 use engine::pick::{Pick, Picked, Picker};
 use engine::play::{End, PlayOptions, Player, Progress, Repeat};
 use engine::record::{CLICK_IT, CLICKED, NOTHING, RecordOptions, Recorder};
@@ -112,7 +112,7 @@ pub fn start(app: App, folder: &Path) -> std::io::Result<()> {
     let library = Library::open(&macros)?;
     let hotkeys = Hotkeys::start(|i| {
         later(move |s| match i {
-            0 => s.record(false),
+            0 => s.record(),
             1 => s.play(),
             2 => s.pause(),
             3 => s.toggle_clicker(),
@@ -141,6 +141,7 @@ pub fn start(app: App, folder: &Path) -> std::io::Result<()> {
 pub fn finish() {
     if let Some(mut s) = STATE.with(|cell| cell.borrow_mut().take()) {
         s.waiting = None;
+        s.read_typed();
         match std::mem::replace(&mut s.job, Job::Idle) {
             // A recording is worth keeping
             Job::Recording(r, _) => s.keep(r.stop()),
@@ -149,7 +150,10 @@ pub fn finish() {
             Job::Idle => {}
         }
         let at = s.app.window().position();
-        s.settings.window = Some((at.x, at.y));
+        // A minimized window is far outside
+        if win::on_a_screen(at.x, at.y) {
+            s.settings.window = Some((at.x, at.y));
+        }
         s.save_settings();
     }
 }
@@ -247,7 +251,7 @@ impl State {
         let Job::Playing { player, told, .. } = &mut self.job else { return };
         let p = player.progress();
         // After the last run the finished message comes instead
-        let last = set.repeat == 1 && p.loops >= set.repeat_times as u32;
+        let last = p.loops >= match set.repeat { 0 => 1, 1 => set.repeat_times as u32, _ => u32::MAX };
         if set.webhook_when == 0 || last || p.elapsed < told.1 + gap || (every_run && p.loops == told.0) {
             return;
         }
@@ -311,29 +315,30 @@ impl State {
         api.set_progress(progress);
     }
 
-    /// by_button: stopped with a click on our own window, which must not end up in the macro
-    pub fn record(&mut self, by_button: bool) {
+    pub fn record(&mut self) {
         if self.waiting.is_some() {
             return;
         }
+        // One that another program uses does nothing here, so it is recorded like any key
+        let ours = |ids: &[usize]| -> Vec<usize> { ids.iter().copied().filter(|i| !self.taken.contains(i)).collect() };
+        let (all, with_shift) = (ours(&[0, 1, 2, 3, 4]), ours(&[0, 4]));
         match std::mem::replace(&mut self.job, Job::Idle) {
             Job::Recording(r, _) => {
-                let mut m = r.stop();
+                let m = r.stop();
                 self.stopped();
-                if by_button {
-                    drop_last_click(&mut m);
-                }
                 self.keep(m);
             }
             Job::Idle => {
                 let options = RecordOptions {
                     follow_window: self.settings.follow_window,
-                    ignore: self.settings.hotkeys.iter().flatten().copied().collect(),
-                    with_shift: [0, 4].iter().filter_map(|&i| self.settings.hotkeys[i]).collect(),
+                    ignore: all.iter().filter_map(|&i| self.settings.hotkeys[i]).collect(),
+                    with_shift: with_shift.iter().filter_map(|&i| self.settings.hotkeys[i]).collect(),
                 };
                 match Recorder::start(options) {
                     Ok(r) => {
-                        self.hotkeys.with_shift_and_ctrl(&[0, 4]);
+                        self.hotkeys.with_shift_and_ctrl(&with_shift);
+                        // Or the first Space for the game would press our stop button
+                        win::give_focus_away();
                         self.hint = (NOTHING, Instant::now());
                         self.job = Job::Recording(r, Instant::now());
                         self.api().set_view(View::Main);
@@ -389,6 +394,7 @@ impl State {
             Job::Idle if self.waiting.is_none() => {}
             _ => return,
         }
+        self.read_typed();
         let Some((entry, m)) = &self.open else {
             self.say("Record a macro first.");
             return;
@@ -413,6 +419,7 @@ impl State {
             win::give_focus_away();
         }
         self.hotkeys.with_held(&[1, 2], &m);
+        let own_key = hotkeys::played(&self.settings.hotkeys, &[1, 2, 0, 3, 4], &m).filter(|i| !self.taken.contains(i));
         // Our own window must not hide what the macro looks for
         if m.watches() {
             screenshot::leave_out(win::hwnd() as isize, true);
@@ -427,6 +434,10 @@ impl State {
         });
         self.job = Job::Playing { player, paused: false, name, told: (0, Duration::ZERO) };
         self.running(Mode::Playing);
+        if let Some(i) = own_key {
+            let key = self.settings.hotkeys[i].map(hotkeys::name).unwrap_or_default();
+            self.fail(format!("This macro presses {key} itself, which is also the hotkey for {}. Change one of them.", HOTKEY_LABELS[i]));
+        }
     }
 
     fn ended(&mut self, run: u64, end: End, mut p: Progress, shot: Option<std::io::Result<Screenshot>>) {
@@ -491,6 +502,7 @@ impl State {
                     at: if set.click_fixed { set.click_at } else { None },
                 });
                 self.job = Job::Clicking(clicker, Instant::now());
+                self.hotkeys.with_shift_and_ctrl(&[3]);
                 self.running(Mode::Clicking);
             }
             _ => {}
@@ -585,7 +597,10 @@ impl State {
         let Some(e) = self.list.get(i).cloned() else { return };
         match format::load(&e.path) {
             Ok(m) => {
-                self.open_macro(e, m);
+                // Clicked again, so its Undo stays
+                if !self.open.as_ref().is_some_and(|(o, now)| o.path == e.path && **now == m) {
+                    self.open_macro(e, m);
+                }
                 self.api().set_selected(i as i32);
             }
             Err(err) => {
@@ -660,7 +675,9 @@ impl State {
         }
         // Already in the list, so only open it. It may have been put there just now.
         self.reload();
-        if let Some(i) = self.list.iter().position(|e| e.path == path) {
+        // The same file can be written in other ways, for example in small letters
+        let real = std::fs::canonicalize(path).ok();
+        if let Some(i) = self.list.iter().position(|e| e.path == path || real.is_some() && std::fs::canonicalize(&e.path).ok() == real) {
             self.select(i);
             return;
         }
@@ -828,6 +845,23 @@ impl State {
         self.show_hotkeys();
     }
 
+    /// Whatever the last view asked for is not wanted anymore
+    pub fn view_changed(&mut self) {
+        if self.cut.is_none() && self.waiting.as_ref().is_some_and(|(what, _)| *what != Waiting::WhileRecording) {
+            self.waiting = None;
+            self.show_waiting();
+        }
+        self.read_typed();
+    }
+
+    /// Now and then, for what Windows does not tell: another screen, or the user went to another program
+    pub fn look_around(&mut self) {
+        self.measure_screen();
+        if matches!(self.waiting, Some((Waiting::Hotkey(_) | Waiting::AddKey, _))) && win::left() {
+            self.view_changed();
+        }
+    }
+
     fn done_waiting(&mut self, what: Waiting) -> bool {
         let ours = self.waiting.as_ref().is_some_and(|(w, _)| *w == what);
         if ours {
@@ -857,7 +891,15 @@ impl State {
                 self.save_settings();
                 self.set_hotkeys();
             }
-            _ => self.insert(1, |m, at| edit::insert_key(m, at, key)),
+            _ => {
+                // It would stop or pause the macro, and games do not get to see a hotkey
+                let plain = engine::model::Hotkey { vk: key.vk, ctrl: false, alt: false, shift: false };
+                if let Some(i) = (0..HOTKEYS).find(|&i| self.settings.hotkeys[i] == Some(plain)) {
+                    self.fail(format!("{} is the hotkey for {}, so a macro cannot use it. Change the hotkey first.", hotkeys::name(plain), HOTKEY_LABELS[i]));
+                    return;
+                }
+                self.insert(1, |m, at| edit::insert_key(m, at, key))
+            }
         }
     }
 
@@ -1080,6 +1122,20 @@ impl State {
         api.set_webhook_minutes(s.webhook_minutes);
     }
 
+    /// The webhook field does not say that it was changed if it disappears while it is used
+    fn read_typed(&mut self) {
+        if self.api().get_webhook().trim() != self.settings.webhook {
+            self.read_settings();
+        }
+    }
+
+    /// The window must not be higher than its screen
+    pub fn measure_screen(&self) {
+        if let Some(room) = win::room() {
+            self.api().set_room(room as f32 / self.app.window().scale_factor());
+        }
+    }
+
     /// Something in the window was changed
     pub fn read_settings(&mut self) {
         let api = self.app.global::<Api>();
@@ -1101,8 +1157,11 @@ impl State {
         s.webhook_minutes = api.get_webhook_minutes().clamp(1, 1440);
         let url = api.get_webhook().trim().to_string();
         let ok = url.is_empty() || webhook::valid(&url);
-        api.set_webhook_state(if ok { "" } else { "Not a Discord webhook address. Copy the webhook URL from your Discord channel settings." }.into());
-        s.webhook = if ok { url } else { String::new() };
+        let kept = if s.webhook.is_empty() { "" } else { " The last one is still used." };
+        api.set_webhook_state(if ok { String::new() } else { format!("Not a Discord webhook address. Copy the webhook URL from your Discord channel settings.{kept}") }.into());
+        if ok {
+            s.webhook = url;
+        }
         self.save_settings();
     }
 
@@ -1115,7 +1174,8 @@ impl State {
     pub fn test_webhook(&mut self) {
         self.read_settings();
         let url = self.settings.webhook.clone();
-        if url.is_empty() {
+        // Not the last one if something else is typed now
+        if url.is_empty() || self.api().get_webhook().trim() != url {
             return;
         }
         self.api().set_webhook_state("Sending".into());
@@ -1156,19 +1216,107 @@ fn countdown(what: &str, left: Duration) -> String {
     format!("{what} <t:{at}:R>")
 }
 
-/// Removes everything from the last left press on: that was the click on our stop button
-fn drop_last_click(m: &mut Macro) {
-    let press = |s: &engine::model::Step| matches!(s.action, Action::Button { button: Button::Left, down: true });
-    if let Some(at) = m.steps.iter().rposition(press) {
-        m.steps.truncate(at);
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::model::{Action, Hotkey, Key, Step};
+    use slint::platform::{Platform, WindowAdapter, software_renderer::{MinimalSoftwareWindow, RepaintBufferType}};
 
-#[test]
-fn stop_click_is_dropped() {
-    use engine::model::Step;
-    let click = |down| Step { wait: 1, action: Action::Button { button: Button::Left, down } };
-    let mut m = Macro { steps: vec![click(true), click(false), click(true), click(false)], ..Default::default() };
-    drop_last_click(&mut m);
-    assert_eq!(m.steps, [click(true), click(false)]);
+    struct Hidden(Rc<MinimalSoftwareWindow>);
+    impl Platform for Hidden {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Everything but the window and the hotkeys, in an empty temporary folder
+    fn state(name: &str) -> (State, PathBuf) {
+        let _ = slint::platform::set_platform(Box::new(Hidden(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))));
+        let folder = std::env::temp_dir().join(format!("retrack-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let macros = folder.join("macros");
+        let library = Library::open(&macros).unwrap();
+        let s = State {
+            app: App::new().unwrap(), settings: Settings::default(), settings_file: folder.join("settings.json"), folder: macros, library,
+            steps: Rc::new(Steps::default()), hotkeys: Hotkeys::start(|_| {}),
+            list: vec![], open: None, undo: vec![], redo: vec![], job: Job::Idle, run: 0, waiting: None, cut: None, cut_at: (0, 0),
+            hint: (NOTHING, Instant::now()), game: 0, taken: vec![], timer: Timer::default(),
+        };
+        s.show_settings();
+        (s, folder)
+    }
+
+    fn click(down: bool) -> Step {
+        Step { wait: 1, action: Action::Button { button: Button::Left, down } }
+    }
+    fn add(s: &mut State, name: &str) -> Entry {
+        let m = Macro { steps: vec![click(true), click(false)], ..Default::default() };
+        let e = s.library.add(name, &m).unwrap();
+        s.added(e.clone(), m);
+        e
+    }
+
+    #[test]
+    fn leaving_a_view_stops_waiting_and_keeps_the_webhook() {
+        let (mut s, folder) = state("leave");
+        s.waiting = Some((Waiting::AddKey, Box::new(())));
+        s.api().set_webhook("https://discord.com/api/webhooks/1/abc".into());
+        s.view_changed();
+        assert!(s.idle());
+        assert_eq!(Settings::load(&folder.join("settings.json")).unwrap().webhook, "https://discord.com/api/webhooks/1/abc");
+        // A picture that is being cut out needs its Done or Cancel
+        s.waiting = Some((Waiting::AddPicture, Box::new(())));
+        s.cut = Some(Cutout::new(Screenshot::new(1, 1, vec![0; 3]).into()));
+        s.view_changed();
+        assert!(!s.idle());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_webhook_keeps_the_last_one() {
+        let (mut s, folder) = state("webhook");
+        let saved = || Settings::load(&folder.join("settings.json")).unwrap().webhook;
+        for (typed, kept) in [("https://discord.com/api/webhooks/1/abc", "https://discord.com/api/webhooks/1/abc"), ("x", "https://discord.com/api/webhooks/1/abc"), ("", "")] {
+            s.api().set_webhook(typed.into());
+            s.view_changed();
+            assert_eq!(saved(), kept);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn clicking_the_open_macro_keeps_its_undo() {
+        let (mut s, folder) = state("undo");
+        let e = add(&mut s, "Farm");
+        s.waiting = Some((Waiting::AddKey, Box::new(())));
+        s.got_key(Waiting::AddKey, Some((Hotkey { vk: 0x57, ctrl: false, alt: false, shift: false }, Key { scan: 17, extended: false, vk: 0x57 })));
+        s.select(0);
+        assert_eq!(s.undo.len(), 1);
+        // Changed by another program
+        format::save(&e.path, &Macro { steps: vec![click(true)], ..Default::default() }).unwrap();
+        s.select(0);
+        assert_eq!((s.undo.len(), s.open.as_ref().unwrap().1.steps.len()), (0, 1));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn its_own_hotkeys_cannot_be_steps() {
+        let (mut s, folder) = state("own");
+        add(&mut s, "Farm");
+        for (vk, steps) in [(0x71, 2), (0x72, 2), (0x77, 2), (0x57, 4)] {
+            s.waiting = Some((Waiting::AddKey, Box::new(())));
+            s.got_key(Waiting::AddKey, Some((Hotkey { vk, ctrl: false, alt: false, shift: false }, Key { scan: 17, extended: false, vk })));
+            assert_eq!(s.open.as_ref().unwrap().1.steps.len(), steps);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_same_file_is_not_imported_twice() {
+        let (mut s, folder) = state("same");
+        let e = add(&mut s, "Farm");
+        s.import_file(&PathBuf::from(e.path.to_string_lossy().to_uppercase()));
+        assert_eq!(s.list.len(), 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

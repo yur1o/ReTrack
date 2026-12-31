@@ -20,7 +20,9 @@ fn wide(s: &str) -> Vec<u16> {
 pub fn hwnd() -> HWND {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> i32 {
         unsafe {
-            if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
+            // The window toolkit has a second one that counts as visible, but is a tool window
+            let helper = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
+            if helper || IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
                 return 1;
             }
             *(out as *mut HWND) = h;
@@ -63,8 +65,21 @@ pub fn front() -> isize {
     unsafe { GetForegroundWindow() as isize }
 }
 
+/// True if the user is in another program
+pub fn left() -> bool {
+    let front = unsafe { GetForegroundWindow() };
+    // There is none for a moment while it changes
+    !front.is_null() && unsafe { GetWindowThreadProcessId(front, null_mut()) != GetCurrentThreadId() }
+}
+
 pub fn to_front(window: isize) {
-    unsafe { SetForegroundWindow(window as HWND) };
+    unsafe {
+        if IsIconic(window as HWND) != 0 {
+            // Another program may hang, so do not wait for it
+            if window as HWND == hwnd() { ShowWindow(window as HWND, SW_RESTORE) } else { ShowWindowAsync(window as HWND, SW_RESTORE) };
+        }
+        SetForegroundWindow(window as HWND);
+    }
 }
 
 /// Gives the keyboard to the window behind ours, so played keys do not land in our own window
@@ -74,16 +89,17 @@ pub fn give_focus_away() {
         if ours.is_null() || GetForegroundWindow() != ours {
             return;
         }
-        let mut h = GetWindow(ours, GW_HWNDNEXT);
-        while !h.is_null() {
-            let tool = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0;
-            if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !tool && GetWindowTextLengthW(h) > 0 {
-                SetForegroundWindow(h);
-                return;
-            }
-            h = GetWindow(h, GW_HWNDNEXT);
+        if let Some(behind) = engine::target::front_or_behind() {
+            SetForegroundWindow(behind as HWND);
         }
     }
+}
+
+/// Free height of the screen our window is on, in real pixels
+pub fn room() -> Option<i32> {
+    let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let ok = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd(), MONITOR_DEFAULTTONEAREST), &mut m) } != 0;
+    ok.then_some(m.rcWork.bottom - m.rcWork.top)
 }
 
 pub fn on_a_screen(x: i32, y: i32) -> bool {

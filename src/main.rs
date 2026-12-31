@@ -55,8 +55,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let (Some((x, y)), Some(w)) = (s.window_at(), window.upgrade()) {
                 w.window().set_position(PhysicalPosition::new(x, y));
             }
+            s.measure_screen();
         })
     });
+    let around = Timer::default();
+    around.start(slint::TimerMode::Repeated, Duration::from_millis(500), || with(|s| s.look_around()));
     slint::run_event_loop()?;
     app::finish();
     Ok(())
@@ -65,7 +68,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn wire(app: &App) {
     let api = app.global::<Api>();
     api.on_dismiss_notice(|| with(|s| s.dismiss()));
-    api.on_record(|| with(|s| s.record(true)));
+    api.on_record(|| with(|s| s.record()));
     api.on_play(|| with(|s| s.play()));
     api.on_pause(|| with(|s| s.pause()));
     api.on_toggle_clicker(|| with(|s| s.toggle_clicker()));
@@ -115,10 +118,17 @@ fn wire(app: &App) {
     api.on_test_webhook(|| with(|s| s.test_webhook()));
 
     // Windows gets the new size a moment later
-    api.on_resized(|| Timer::single_shot(Duration::from_millis(50), win::keep_on_screen));
+    api.on_resized(|| {
+        Timer::single_shot(Duration::from_millis(50), || {
+            with(|s| s.measure_screen());
+            win::keep_on_screen();
+        })
+    });
+    api.on_view_changed(|| with(|s| s.view_changed()));
     api.on_drag(win::drag);
     let window = app.as_weak();
     api.on_minimize(move || {
+        with(|s| s.view_changed());
         if let Some(w) = window.upgrade() {
             w.window().set_minimized(true);
         }

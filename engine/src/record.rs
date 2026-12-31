@@ -3,7 +3,7 @@ use crate::{
     look::Picture,
     model::{Action, Button, Hotkey, Key, Look, Macro, OUR_INPUT, Step, Target, Watch},
     pick::Picked,
-    target::win,
+    target::{scaled, win},
 };
 use std::{
     cell::RefCell,
@@ -41,6 +41,9 @@ enum Order {
     Resume(Option<Picked>),
 }
 const ORDER: u32 = WM_APP + 1;
+
+/// Far outside any screen, and a file can still hold it
+const MAX_PLACE: i32 = 100_000;
 
 pub const NOTHING: usize = 0;
 /// A click on it now becomes a click on the picture
@@ -263,13 +266,16 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
         let high = (m.mouseData >> 16) as u16;
         let side = if high == 1 { Button::X1 } else { Button::X2 };
         let button = |button, down| {
-            // Our own window can lie over the picture, and a click on it is not one on the picture
-            let ours = down && button == Button::Left && win::is_ours(win::window_at(at.0, at.1));
-            with_log(|log, t| if ours { log.press_on_ours(t, at) } else { log.button(t, at, button, down) });
+            let ours = down && win::is_ours(win::window_at(at.0, at.1));
+            with_log(|log, t| if !log.leaves_out(ours) { log.button(t, at, button, down) });
             if !down {
                 // The window may have been dragged, look where it is now
                 unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0) };
             }
+        };
+        let wheel = |sideways| {
+            let ours = win::is_ours(win::window_at(at.0, at.1));
+            with_log(|log, t| if !log.leaves_out(ours) { log.wheel(t, at, high as i16 as i32, sideways) });
         };
         match message as u32 {
             WM_MOUSEMOVE => with_log(|log, t| log.moved(t, at)),
@@ -281,8 +287,8 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
             WM_MBUTTONUP => button(Button::Middle, false),
             WM_XBUTTONDOWN => button(side, true),
             WM_XBUTTONUP => button(side, false),
-            WM_MOUSEWHEEL => with_log(|log, t| log.wheel(t, at, high as i16 as i32, false)),
-            WM_MOUSEHWHEEL => with_log(|log, t| log.wheel(t, at, high as i16 as i32, true)),
+            WM_MOUSEWHEEL => wheel(false),
+            WM_MOUSEHWHEEL => wheel(true),
             _ => {}
         }
     }
@@ -292,7 +298,9 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
 unsafe extern "system" fn key_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     let k = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
     if code >= 0 && k.dwExtraInfo != OUR_INPUT {
-        with_log(|log, t| log.key(t, win::hooked_key(k), k.flags & LLKHF_UP == 0));
+        let down = k.flags & LLKHF_UP == 0;
+        let ours = down && win::is_ours(unsafe { GetForegroundWindow() });
+        with_log(|log, t| if !log.leaves_out(ours) { log.key(t, win::hooked_key(k), down) });
     }
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
 }
@@ -323,8 +331,8 @@ struct Fresh {
 }
 
 impl Fresh {
-    fn holds(&self, at: (i32, i32), origin: (i32, i32)) -> bool {
-        let (x, y) = (at.0 - origin.0, at.1 - origin.1);
+    /// At is a recorded position
+    fn holds(&self, (x, y): (i32, i32)) -> bool {
         (self.area[0]..self.area[2]).contains(&x) && (self.area[1]..self.area[3]).contains(&y)
     }
 }
@@ -346,7 +354,10 @@ struct Log {
     /// Microseconds since the start. None was removed again.
     steps: Vec<(u64, Option<Action>)>,
     count: Arc<AtomicUsize>,
-    origin: (i32, i32),
+    /// Where the followed window is now
+    place: win::Place,
+    /// The size it had at the start, which positions are saved for. 0 without a window.
+    size: (i32, i32),
     /// Where the recording has put the cursor, if that is known
     cursor: Option<(i32, i32)>,
     keys: Vec<Held>,
@@ -375,7 +386,8 @@ impl Log {
             // shortcut: growing past this copies the list inside a hook (10 ms or so), use chunks if anyone notices
             steps: Vec::with_capacity(1 << 20),
             count,
-            origin: (0, 0),
+            place: win::Place { x: 0, y: 0, width: 0, height: 0 },
+            size: (0, 0),
             cursor: None,
             keys: Vec::new(),
             buttons: Vec::new(),
@@ -410,11 +422,21 @@ impl Log {
     fn set_origin(&mut self, place: Option<win::Place>) {
         if let Some(place) = place
             && self.buttons.is_empty()
-            && self.origin != (place.x, place.y)
+            && self.place != place
         {
-            self.origin = (place.x, place.y);
+            if self.size == (0, 0) {
+                self.size = (place.width, place.height);
+            }
+            self.place = place;
             self.cursor = None;
         }
+    }
+
+    /// Screen position to a position as it is saved
+    fn saved(&self, at: (i32, i32)) -> (i32, i32) {
+        let (x, y) = scaled(self.size, self.place, at.0, at.1);
+        // A window can get so small that a file could not hold the number
+        (x.clamp(-MAX_PLACE, MAX_PLACE), y.clamp(-MAX_PLACE, MAX_PLACE))
     }
 
     fn key(&mut self, t: u64, key: Key, down: bool) {
@@ -481,7 +503,8 @@ impl Log {
     fn moved(&mut self, t: u64, at: (i32, i32)) {
         if !self.camera() && self.cursor != Some(at) {
             self.cursor = Some(at);
-            self.push(t, Action::Move { x: at.0 - self.origin.0, y: at.1 - self.origin.1 });
+            let (x, y) = self.saved(at);
+            self.push(t, Action::Move { x, y });
         }
     }
 
@@ -493,7 +516,8 @@ impl Log {
         if button == Button::Left && !down && self.clicked_picture(at) {
             return;
         }
-        let fresh = self.fresh.take_if(|f| button == Button::Left && down && f.holds(at, self.origin));
+        let saved = self.saved(at);
+        let fresh = self.fresh.take_if(|f| button == Button::Left && down && f.holds(saved));
         self.moved(t, at);
         let step = self.push(t, Action::Button { button, down });
         if down {
@@ -548,7 +572,7 @@ impl Log {
     /// The macro then clicks the picture, so the click on this place goes out again.
     fn clicked_picture(&mut self, at: (i32, i32)) -> bool {
         let Some((f, press)) = self.clicking.take() else { return false };
-        if !f.holds(at, self.origin) {
+        if !f.holds(self.saved(at)) {
             return false;
         }
         Arc::make_mut(&mut self.pictures[f.picture]).click = true;
@@ -566,11 +590,10 @@ impl Log {
         true
     }
 
-    fn press_on_ours(&mut self, t: u64, at: (i32, i32)) {
-        let (fresh, hint) = (self.fresh.take(), self.hint.load(Relaxed));
-        self.button(t, at, Button::Left, true);
-        self.fresh = fresh;
-        self.hint.store(hint, Relaxed);
+    /// What the user does in our own window is not for the macro, such as moving it or the click on Stop.
+    /// While a game holds the mouse it gets the click, even if our window is there.
+    fn leaves_out(&self, ours: bool) -> bool {
+        ours && !self.captured && self.buttons.is_empty()
     }
 
     /// Goes on after a pause that began at t. Gives the time it is now for the recording.
@@ -582,7 +605,8 @@ impl Log {
                 Picked::Color { x, y, rgb } => Look::Color { x, y, rgb },
                 Picked::Picture { x, y, picture } => {
                     let (width, height) = picture.shot.size();
-                    fresh = Some(Fresh { step: self.steps.len(), picture: self.pictures.len(), area: [x, y, x + width as i32, y + height as i32] });
+                    let (width, height) = self.saved((self.place.x + width as i32, self.place.y + height as i32));
+                    fresh = Some(Fresh { step: self.steps.len(), picture: self.pictures.len(), area: [x, y, x + width, y + height] });
                     self.pictures.push(picture.into());
                     Look::Picture(self.pictures.len() - 1)
                 }
@@ -911,7 +935,7 @@ mod tests {
         // A press on our own window does not count, and cancelling a second pick keeps the first one
         let mut l = log(&[]);
         start(&mut l);
-        l.press_on_ours(1500, (1110, 555));
+        assert!(l.leaves_out(true) && !l.leaves_out(false));
         l.button(1600, (1110, 555), Button::Left, false);
         assert_eq!(l.resume(1700, None, vec![]), 1700);
         assert_eq!((l.pictures[0].click, l.hint.load(Relaxed)), (false, CLICK_IT));
@@ -919,7 +943,7 @@ mod tests {
         l.button(2000, (1110, 555), Button::Left, true);
         l.button(2100, (1190, 555), Button::Left, false);
         assert!(!l.pictures[0].click && l.rewind.is_none());
-        assert_eq!(done(l, 2200).iter().filter(|s| matches!(s.1, Action::Button { .. })).count(), 4);
+        assert_eq!(done(l, 2200).iter().filter(|s| matches!(s.1, Action::Button { .. })).count(), 2);
 
         // Next to it, or after another key, it stays a click on that place
         for key_first in [false, true] {
@@ -1058,6 +1082,46 @@ mod tests {
             (3, Action::Move { x: 6, y: 5 }),
             (9, click(Button::Right, false)),
         ]);
+    }
+
+    #[test]
+    fn positions_are_saved_for_the_size_at_the_start() {
+        let place = |width, height| Some(win::Place { x: 100, y: 0, width, height });
+        let mut l = log(&[]);
+        l.set_origin(place(800, 600));
+        l.moved(1, (500, 300));
+        l.set_origin(place(1600, 1200));
+        l.moved(2, (900, 600));
+        // A picture of 100 by 100 on the larger window
+        let shot = Screenshot::new(100, 100, vec![7; 30_000]);
+        l.resume(3, Some(Picked::Picture { x: 200, y: 200, picture: shot.into() }), vec![]);
+        l.button(4, (100 + 498, 498), Button::Left, true);
+        l.button(5, (100 + 498, 498), Button::Left, false);
+        assert_eq!(l.hint.load(Relaxed), CLICKED);
+        l.moved(6, (100 + 502, 502));
+        let moves: Vec<_> = done(l, 9).into_iter().filter(|s| matches!(s.1, Action::Move { .. })).map(|s| s.1).collect();
+        // The first is left out, as only the last one before a wait counts
+        assert_eq!(moves, [Action::Move { x: 400, y: 300 }, Action::Move { x: 251, y: 251 }]);
+    }
+
+    #[test]
+    fn a_nearly_closed_window_can_still_be_saved() {
+        let mut l = log(&[]);
+        l.set_origin(Some(win::Place { x: 0, y: 0, width: 1920, height: 1080 }));
+        l.set_origin(Some(win::Place { x: 0, y: 0, width: 200, height: 1 }));
+        l.moved(2, (300, 1000));
+        assert_eq!(done(l, 9), [(2, Action::Move { x: 2880, y: MAX_PLACE })]);
+    }
+
+    #[test]
+    fn a_game_that_holds_the_mouse_gets_the_click_over_our_window() {
+        let mut l = log(&[]);
+        assert!(l.leaves_out(true));
+        l.button(1, (5, 5), Button::Right, true);
+        assert!(!l.leaves_out(true));
+        l.button(2, (5, 5), Button::Right, false);
+        l.captured = true;
+        assert!(!l.leaves_out(true));
     }
 
     #[test]

@@ -8,6 +8,7 @@ component Step inherits Rectangle {
     in property <bool> current;
     in property <bool> enabled;
     callback pressed(bool, bool);
+    callback wheel(length) -> bool;
     accessible-role: list-item;
     accessible-label: root.step.title + " " + root.step.detail + ", " + root.step.wait;
     accessible-item-selectable: true;
@@ -21,6 +22,10 @@ component Step inherits Rectangle {
         border-width: root.current ? 2px : 0px;
         border-color: T.accent-ink;
         background: root.step.selected ? T.raised : touch.has-hover ? T.raised.with-alpha(0.5) : transparent;
+    }
+    // On its own, as the wheel also works while the rows are off
+    TouchArea {
+        scroll-event(e) => { root.wheel(e.delta-y) ? accept : reject }
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -124,6 +129,7 @@ export component Editor inherits Card {
                 step: r;
                 current: root.by-keyboard && i == Memory.row;
                 enabled: root.idle;
+                wheel(y) => { list.wheel(y) }
                 pressed(shift, ctrl) => {
                     Memory.row = i;
                     Api.row-clicked(i, shift, ctrl);

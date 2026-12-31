@@ -12,6 +12,11 @@ pub fn front() -> Option<Target> {
     (hwnd == unsafe { GetForegroundWindow() }).then(|| win::describe(hwnd))?
 }
 
+/// The window in front, or the one behind ours
+pub fn front_or_behind() -> Option<isize> {
+    win::front_window().map(|h| h as isize)
+}
+
 /// Screen position to a position as it is recorded: from the inside corner of the target's window, at the size it had.
 /// None if the window is not open or minimized.
 pub fn recorded(t: &Target, x: i32, y: i32) -> Option<(i32, i32)> {
@@ -21,8 +26,13 @@ pub fn recorded(t: &Target, x: i32, y: i32) -> Option<(i32, i32)> {
 
 /// The same, when the window is at this place
 pub(crate) fn recorded_at(t: &Target, p: win::Place, x: i32, y: i32) -> (i32, i32) {
+    scaled((t.width, t.height), p, x, y)
+}
+
+/// The same, for a window that had this size
+pub(crate) fn scaled(was: (i32, i32), p: win::Place, x: i32, y: i32) -> (i32, i32) {
     let axis = |v: i32, was: i32, is: i32| if was <= 0 || was == is { v } else { (v as f64 * was as f64 / is as f64).round() as i32 };
-    (axis(x - p.x, t.width, p.width), axis(y - p.y, t.height, p.height))
+    (axis(x - p.x, was.0, p.width), axis(y - p.y, was.1, p.height))
 }
 
 /// Brings the target's window to the front, at the size it was recorded. False if it is not open.

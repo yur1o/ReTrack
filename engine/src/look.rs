@@ -1,6 +1,6 @@
 //! Finds a color or a small picture in a picture of the screen.
 use crate::screenshot::Screenshot;
-use std::{cell::Cell, io, thread};
+use std::{cell::{Cell, OnceCell}, io, thread};
 
 /// Largest difference in red, green or blue that still counts as the same color
 const CLOSE: u8 = 32;
@@ -11,8 +11,32 @@ const STANDS_OUT: u8 = 48;
 const SEE_THROUGH: u8 = 44;
 /// This many percent of the pixels must be right, unless the user picks another number
 const LIKE: u8 = 85;
-/// Games draw the same thing a bit smaller or larger, so these sizes are tried too
-const SIZES: [f32; 6] = [0.96, 1.04, 0.92, 1.08, 0.88, 1.12];
+/// Games draw the same thing a bit smaller or larger, so sizes up to this much different are tried too
+const OTHER_SIZES: f32 = 0.12;
+
+/// Pixels on each side of a part that is checked on its own, about a letter or two
+const PART: usize = 16;
+/// Percent of the drawing in one part that may be different
+const PART_MISSES: usize = 30;
+
+/// Larger pictures are made smaller, but not below this many pixels, before other sizes of them are tried
+const LARGE: usize = 200;
+/// The same for the shorter side
+const THIN: usize = 60;
+
+/// Rough ones first, so most are found after a few looks, and then those in between. Close enough together that a picture in between is at most about half a pixel off, up to 100 pixels.
+fn sizes(width: usize, height: usize) -> Vec<f32> {
+    let step = (1.0 / width.max(height).max(1) as f32).clamp(0.01, 0.04);
+    let steps = (OTHER_SIZES / step).round() as usize;
+    let up_to = |steps: usize| (1..=steps).flat_map(move |i| [-1.0, 1.0].map(|way| 1.0 + way * OTHER_SIZES * i as f32 / steps as f32));
+    let mut all: Vec<f32> = up_to(3).collect();
+    for size in up_to(steps) {
+        if all.iter().all(|s| (s - size).abs() > 0.001) {
+            all.push(size);
+        }
+    }
+    all
+}
 
 pub(crate) fn difference(a: [u8; 3], b: [u8; 3]) -> u8 {
     a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]))
@@ -91,6 +115,14 @@ impl Picture {
         used().min_by_key(|at| at.0.abs_diff(x).pow(2) + at.1.abs_diff(y).pow(2)).unwrap_or((x, y))
     }
 
+    /// Much smaller. Only parts of which nothing was removed count.
+    fn shrunk(&self, by: f32) -> Picture {
+        let shot = self.shot.shrunk(by);
+        let (width, height) = shot.size();
+        let removed = Screenshot::new(self.shot.size().0 as u32, self.shot.size().1 as u32, self.used.iter().flat_map(|u| [if *u { 0 } else { 255 }; 3]).collect()).shrunk(by);
+        Picture { used: (0..width * height).map(|i| removed.rgb_at(i)[0] == 0).collect(), shot, ..*self }
+    }
+
     fn resized(&self, factor: f32) -> Picture {
         let (width, height) = self.shot.size();
         let new = |size: usize| ((size as f32 * factor).round() as usize).max(1);
@@ -127,12 +159,18 @@ pub struct Finder {
     groups: [Vec<Dot>; 3],
     /// Only for a plain shape: places around it, which must not have its color
     around: Vec<Dot>,
+    /// Made from a picture at another size
+    soft: bool,
     /// Percent that may be different
     misses: usize,
     /// Where to click, from the top left corner
     middle: (usize, usize),
-    /// The same at other sizes
-    others: Vec<Finder>,
+    /// The same at other sizes, made when they are first needed because that takes long for a large picture
+    others: Vec<(f32, OnceCell<Option<Finder>>)>,
+    /// What they are made from
+    source: Option<Picture>,
+    /// Other sizes of a large picture are looked for in a screen that is this many times smaller, or it takes too long
+    shrink: usize,
     /// The size that was found last, 0 is this one
     last: Cell<usize>,
     /// The other size whose turn it is
@@ -148,32 +186,62 @@ impl Finder {
     /// soft is for a picture at another size, whose edges are up to half a pixel off
     fn make(picture: &Picture, soft: bool) -> Option<Finder> {
         // The rim next to removed parts is mixed with what was behind it, so it only counts if the rest is not enough
-        let (shot, inner) = (&picture.shot, without_rim(picture));
+        let whole = picture.used.iter().all(|u| *u);
+        let (shot, inner) = (&picture.shot, if whole { picture.used.clone() } else { without_rim(picture) });
         let main = main_color(shot, &picture.used)?;
-        let finder = Finder::with(shot, &without_blend(picture, &inner, main), soft)
+        let clean = if whole { inner.clone() } else { without_blend(picture, &inner, main) };
+        let finder = Finder::with(shot, &clean, soft)
             .or_else(|| Finder::shape(picture, &inner, main))
             .or_else(|| Finder::with(shot, &inner, soft))
             .or_else(|| Finder::with(shot, &picture.used, soft))?;
-        Some(Finder { misses: 100 - picture.like.clamp(1, 100) as usize, middle: picture.middle(), ..finder })
+        Some(Finder { soft, misses: 100 - picture.like.clamp(1, 100) as usize, middle: picture.middle(), ..finder })
     }
 
     /// Also finds it a bit smaller or larger
     pub fn with_sizes(picture: &Picture) -> Option<Finder> {
-        let others = || SIZES.iter().filter_map(|&size| Finder::make(&picture.resized(size), true)).collect();
-        Finder::new(picture).map(|f| Finder { others: others(), ..f })
+        let (width, height) = picture.shot.size();
+        let finder = Finder::new(picture)?;
+        // Text and thin lines must still be there in the smaller one, above all if they are all that counts
+        let large = if picture.used.iter().all(|u| *u) { LARGE } else { LARGE * 5 / 3 };
+        let mut shrink = (width.max(height) / large).min(width.min(height) / THIN).max(1);
+        while shrink > 1 && Finder::make(&picture.shrunk(shrink as f32), true).is_none() {
+            shrink -= 1;
+        }
+        let others = sizes(width / shrink, height / shrink).into_iter().map(|size| (size, OnceCell::new())).collect();
+        Some(Finder { others, shrink, source: Some(picture.clone()), ..finder })
     }
 
-    /// Where to click it. Tries its own size, the last one that fit and two others, so all had a turn after a few looks.
+    /// 0 is its own size
+    fn sized(&self, size: usize) -> Option<&Finder> {
+        if size == 0 {
+            return Some(self);
+        }
+        let (factor, finder) = &self.others[size - 1];
+        finder.get_or_init(|| {
+            let source = self.source.as_ref()?;
+            let picture = if self.shrink > 1 { source.shrunk(self.shrink as f32 / factor) } else { source.resized(*factor) };
+            Finder::make(&picture, true)
+        }).as_ref()
+    }
+
+    /// Where to click it. Tries its own size, the last one that fit and some others, so all had a turn after a few looks.
     pub fn spot(&self, screen: &Screenshot, stop: impl Fn() -> bool + Sync) -> Option<(usize, usize)> {
         let turn = self.turn.get();
-        self.turn.set(turn + 2);
+        // In a smaller screen they take less time
+        let more = 2 * self.shrink.min(4);
+        self.turn.set(turn + more);
+        let small = OnceCell::new();
         let mut sizes = vec![self.last.get(), 0];
-        sizes.extend((turn..turn + 2).filter_map(|t| t.checked_rem(self.others.len())).map(|i| i + 1));
+        sizes.extend((turn..turn + more).filter_map(|t| t.checked_rem(self.others.len())).map(|i| i + 1));
         for (i, &size) in sizes.iter().enumerate() {
-            let finder = if size == 0 { self } else { &self.others[size - 1] };
-            if !sizes[..i].contains(&size) && let Some((x, y)) = finder.find(screen, &stop) {
+            if sizes[..i].contains(&size) || stop() {
+                continue;
+            }
+            let by = if size == 0 { 1 } else { self.shrink };
+            let screen = if by == 1 { screen } else { small.get_or_init(|| screen.shrunk(by as f32)) };
+            if let Some(finder) = self.sized(size) && let Some((x, y)) = finder.find(screen, &stop) {
                 self.last.set(size);
-                return Some((x + finder.middle.0, y + finder.middle.1));
+                return Some(((x + finder.middle.0) * by + by / 2, (y + finder.middle.1) * by + by / 2));
             }
         }
         None
@@ -183,9 +251,12 @@ impl Finder {
         let (width, height) = p.size();
         // Half of the way to the most different neighbor
         let slack = |x: usize, y: usize| {
+            if !soft {
+                return CLOSE;
+            }
             let near = |c: usize, size: usize| c.saturating_sub(1)..(c + 2).min(size);
             let most = near(y, height).flat_map(|y| near(x, width).map(move |x| (x, y))).map(|(nx, ny)| difference(p.rgb(nx, ny), p.rgb(x, y))).max();
-            CLOSE + if soft { most.unwrap_or(0) / 2 } else { 0 }
+            CLOSE + most.unwrap_or(0) / 2
         };
         let dots = || (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).filter(|&(x, y)| used[y * width + x]).map(|(x, y)| (x, y, p.rgb(x, y), slack(x, y)));
         let main = main_color(p, used)?;
@@ -199,7 +270,7 @@ impl Finder {
         let edges = if edges.len() >= 16 { edges } else { vec![] };
         (drawing.len() >= 16).then(|| Finder {
             width, height, groups: [edges, drawing, background].map(scatter), around: vec![],
-            misses: 0, middle: (0, 0), others: vec![], last: Cell::new(0), turn: Cell::new(0),
+            soft: false, misses: 0, middle: (0, 0), others: vec![], source: None, shrink: 1, last: Cell::new(0), turn: Cell::new(0),
         })
     }
 
@@ -216,7 +287,7 @@ impl Finder {
         let inside: Vec<Dot> = inside.into_iter().map(|(x, y)| (x, y, p.shot.rgb(x, y), SEE_THROUGH)).collect();
         (inside.len() >= 16 && around.len() >= 16).then(|| Finder {
             width, height, groups: [vec![], vec![], scatter(inside)], around: scatter(around),
-            misses: 0, middle: (0, 0), others: vec![], last: Cell::new(0), turn: Cell::new(0),
+            soft: false, misses: 0, middle: (0, 0), others: vec![], source: None, shrink: 1, last: Cell::new(0), turn: Cell::new(0),
         })
     }
 
@@ -226,6 +297,9 @@ impl Finder {
         let (right, down) = (width.checked_sub(self.width)?, height.checked_sub(self.height)?);
         let groups = self.groups.each_ref().map(|dots| dots.iter().map(|&(x, y, c, slack)| (y * width + x, c, slack)).collect::<Vec<_>>());
         let around: Vec<_> = self.around.iter().map(|&(x, y, c, slack)| (y * width + x, c, slack)).collect();
+        // Another text can hide behind a frame that is right, so with the larger differences allowed here each part must fit
+        let parts: Vec<_> = if self.soft { self.groups[1].iter().map(|&(x, y, ..)| y / PART * self.width.div_ceil(PART) + x / PART).collect() } else { vec![] };
+        let parts = &parts;
         let (groups, around, stop, misses) = (&groups, &around, &stop, self.misses);
         // A look at a few places of both first, or plain parts of the screen take long
         let both: Vec<_> = around.iter().map(|d| (d, false)).zip(groups[2].iter().map(|d| (d, true))).take(24).collect();
@@ -240,7 +314,7 @@ impl Finder {
         let search = move |rows: std::ops::Range<usize>| {
             rows.take_while(|_| !stop())
                 .flat_map(|y| (0..=right).map(move |x| (x, y)))
-                .find(|&(x, y)| quick(y * width + x) && groups.iter().all(|dots| fits(screen, y * width + x, dots, misses, true)) && fits(screen, y * width + x, around, misses, false) && sharp(screen, y * width + x, &groups[0]))
+                .find(|&(x, y)| quick(y * width + x) && !stop() && groups.iter().all(|dots| fits(screen, y * width + x, dots, misses, true)) && fits(screen, y * width + x, around, misses, false) && sharp(screen, y * width + x, &groups[0]) && (parts.is_empty() || each_part(screen, y * width + x, &groups[1], parts)))
         };
         // Four at once, each a part of the rows
         let part = (down + 1).div_ceil(4);
@@ -295,8 +369,9 @@ fn fits(screen: &Screenshot, at: usize, dots: &[(usize, [u8; 3], u8)], allowed: 
     for (i, &(step, color, slack)) in dots.iter().enumerate() {
         if (difference(screen.rgb_at(at + step), color) > slack) == same {
             misses += 1;
-            // Clearly wrong, which nearly every place is after a few pixels
-            if misses > 4 + i * allowed / 100 {
+            // Clearly wrong, which nearly every place is after a few pixels. With room for chance, as the wrong ones may come first.
+            let expected = i * allowed / 100;
+            if misses > 4 + expected + expected.isqrt() {
                 return false;
             }
         }
@@ -317,6 +392,20 @@ fn sharp(screen: &Screenshot, at: usize, edges: &[(usize, [u8; 3], u8)]) -> bool
     found.count() * 3 >= edges.len() * 2
 }
 
+/// True if no part of the drawing is mostly wrong
+fn each_part(screen: &Screenshot, at: usize, drawing: &[(usize, [u8; 3], u8)], parts: &[usize]) -> bool {
+    let (width, height) = screen.size();
+    let mut counts = vec![(0, 0); parts.iter().max().map_or(0, |p| p + 1)];
+    for (&(step, color, slack), &part) in drawing.iter().zip(parts) {
+        counts[part].0 += 1;
+        // Thin lines can be a pixel off at another size
+        let (x, y) = ((at + step) % width, (at + step) / width);
+        let near = |c: usize, size: usize| c.saturating_sub(1)..(c + 2).min(size);
+        counts[part].1 += !near(y, height).any(|y| near(x, width).any(|x| difference(screen.rgb(x, y), color) <= slack)) as usize;
+    }
+    counts.iter().all(|&(all, wrong)| all < PART || wrong * 100 <= all * PART_MISSES)
+}
+
 /// Mixes the order, so the first few already come from all over the picture
 fn scatter(dots: Vec<Dot>) -> Vec<Dot> {
     let n = dots.len();
@@ -334,6 +423,141 @@ fn scatter(dots: Vec<Dot>) -> Vec<Dot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every size had its turn after these
+    const LOOKS: usize = 13;
+
+    #[test]
+    fn another_text_is_not_the_same_picture() {
+        // Two texts as rows of blocks on the same large sign
+        let point = |x: usize, y: usize, text: [u32; 5]| {
+            let (column, row) = (x.wrapping_sub(150) / 18, y.wrapping_sub(255) / 18);
+            if x < 4 || y < 4 || x > 595 || y > 595 { [15, 15, 25] }
+            else if column < 16 && row < 5 && text[row] >> column & 1 == 1 { [250; 3] }
+            else { [40, 90, 170] }
+        };
+        // Smooth edges: the average of 16 points
+        let sign = |size: usize, text: [u32; 5]| image(size, size, |x, y| {
+            let points = (0..16).map(|i| point((x * 8 + i % 4 * 2 + 1) * 75 / size, (y * 8 + i / 4 * 2 + 1) * 75 / size, text));
+            points.fold([0u32; 3], |sum, c| [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]]).map(|c| (c / 16) as u8)
+        });
+        let (a, b) = ([0x76d5_3b9a, 0x1d4e_b26b, 0x5ac3_96d5, 0x3965_7ad2, 0x6b9c_d53a], [0x2d9a_e356, 0x6a5b_19cd, 0x35d6_ac71, 0x5c9b_63a5, 0x14e7_5b9c]);
+        for (picture, size) in [(300, 270), (300, 300), (300, 330), (600, 540), (600, 600), (600, 660)] {
+            let f = Finder::with_sizes(&sign(picture, a).into()).unwrap();
+            let on = |text| { let s = sign(size, text); image(720, 700, move |x, y| if (30..30 + size).contains(&x) && (20..20 + size).contains(&y) { s.rgb(x - 30, y - 20) } else { [90; 3] }) };
+            assert!((0..LOOKS).any(|_| f.spot(&on(a), || false).is_some()), "{picture} {size}");
+            f.last.set(0);
+            assert!((0..LOOKS).all(|_| f.spot(&on(b), || false).is_none()), "{picture} {size}");
+        }
+    }
+
+    #[test]
+    fn rough_sizes_come_first() {
+        let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
+        let rough = [0.96, 1.04, 0.92, 1.08, 0.88, 1.12];
+        assert!(near(&sizes(20, 10), &rough) );
+        assert!(near(&sizes(120, 60)[..6], &rough) && sizes(120, 60).len() == 24);
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_sizes() {
+        let mut n = 77u32;
+        let mut rnd = |m: u32| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n % m };
+        for size in [48usize, 64, 100, 128, 180, 256, 400, 520, 800, 1000] {
+            let (mut found, mut all, mut wrong, mut off, mut looks, mut slow) = (0, 0, 0, 0, 0, std::time::Duration::ZERO);
+            let mut prepare = std::time::Duration::ZERO;
+            for _ in 0..6 {
+                let mut color = || [rnd(256) as u8, rnd(256) as u8, rnd(256) as u8];
+                let (ground, edge) = (color(), color());
+                let colors: Vec<_> = (0..6).map(|_| color()).collect();
+                let shapes: Vec<_> = colors.iter().map(|&c| (0.15 + rnd(70) as f32 / 100.0, 0.15 + rnd(70) as f32 / 100.0, 0.05 + rnd(15) as f32 / 100.0, c)).collect();
+                let point = |x: f32, y: f32| {
+                    let mut c = if (0.07..0.93).contains(&x) && (0.07..0.93).contains(&y) { ground } else { edge };
+                    shapes.iter().for_each(|&(a, b, r, s)| if (x - a).hypot(y - b) < r { c = s });
+                    c
+                };
+                let draw = |size: usize| image(size, size, |x, y| {
+                    let points = (0..16).map(|i| point((x as f32 + (i % 4) as f32 / 4.0 + 0.125) / size as f32, (y as f32 + (i / 4) as f32 / 4.0 + 0.125) / size as f32));
+                    points.fold([0u32; 3], |sum, c| [sum[0] + c[0] as u32, sum[1] + c[1] as u32, sum[2] + c[2] as u32]).map(|c| (c / 16) as u8)
+                });
+                let t = std::time::Instant::now();
+                let Some(f) = Finder::with_sizes(&draw(size).into()) else { continue };
+                prepare = prepare.max(t.elapsed());
+                for percent in [88, 90, 93, 97, 100, 103, 106, 110, 112] {
+                    let shown = draw((size * percent + 50) / 100);
+                    let side = shown.size().0;
+                    let (left, top) = (rnd(97) as usize, rnd(97) as usize);
+                    let screen = image(side + 200, side + 100, |x, y| if (left..left + side).contains(&x) && (top..top + side).contains(&y) { shown.rgb(x - left, y - top) } else { [(90 + x / 40) as u8, 90, (70 + y / 30) as u8] });
+                    all += 1;
+                    for look in 1..=LOOKS {
+                        let t = std::time::Instant::now();
+                        let at = f.spot(&screen, || false);
+                        slow = slow.max(t.elapsed());
+                        if let Some((x, y)) = at {
+                            looks = looks.max(look);
+                            let middle = |v: usize, start: usize| v.abs_diff(start + side / 2);
+                            off = off.max(middle(x, left).max(middle(y, top)));
+                            if (left..left + side).contains(&x) && (top..top + side).contains(&y) { found += 1 } else { wrong += 1 }
+                            break;
+                        }
+                    }
+                }
+                let empty = image(700, 500, |x, y| [(90 + x / 40) as u8, 90, (70 + y / 30) as u8]);
+                wrong += (0..LOOKS).any(|_| f.spot(&empty, || false).is_some()) as usize;
+            }
+            println!("SIZES {size}: found {found} of {all}, wrong {wrong}, at most {off} from the middle, {looks} looks, slowest look {slow:?}, prepared in {prepare:?}");
+        }
+    }
+
+    #[test]
+    fn large_pictures_in_other_sizes() {
+        // A framed button with a disc and a bar, drawn at any size
+        let draw = |size: usize| {
+            let point = |x: f32, y: f32| {
+                if !(0.07..0.93).contains(&x) || !(0.07..0.93).contains(&y) { [20, 20, 30] }
+                else if (x - 0.35).hypot(y - 0.4) < 0.18 { [240, 200, 40] }
+                else if (0.3..0.8).contains(&x) && (0.68..0.78).contains(&y) { [250, 250, 250] }
+                else { [40, 120, 200] }
+            };
+            // Smooth edges, as games draw them: the average of 16 points
+            image(size, size, |x, y| {
+                let points = (0..16).map(|i| point((x as f32 + (i % 4) as f32 / 4.0 + 0.125) / size as f32, (y as f32 + (i / 4) as f32 / 4.0 + 0.125) / size as f32));
+                points.fold([0u32; 3], |sum, c| [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]]).map(|c| (c / 16) as u8)
+            })
+        };
+        for size in [64, 100, 128, 300, 600] {
+            let f = Finder::with_sizes(&draw(size).into()).unwrap();
+            for percent in [90, 93, 100, 105, 110] {
+                let shown = draw(size * percent / 100);
+                let side = shown.size().0;
+                let screen = image(760, 700, |x, y| if (50..50 + side).contains(&x) && (20..20 + side).contains(&y) { shown.rgb(x - 50, y - 20) } else { [90, 90, 90] });
+                assert!((0..LOOKS).any(|_| f.spot(&screen, || false).is_some()), "{size} pixels at {percent}%");
+            }
+        }
+    }
+
+    #[test]
+    fn as_many_wrong_pixels_as_allowed_are_no_problem() {
+        let rgb = |i: usize| if (i % 60 / 6 + i / 60 / 5) % 2 == 0 { [230, 220, 90] } else { [30, 30, 50] };
+        let finder = Finder::new(&Screenshot::new(60, 40, (0..2400).flat_map(rgb).collect()).into()).unwrap();
+        let (mut n, mut lost) = (1u32, 0);
+        for _ in 0..200 {
+            // 10% wrong, 15% are allowed
+            let mut bad = vec![false; 2400];
+            while bad.iter().filter(|b| **b).count() < 240 {
+                n ^= n << 13;
+                n ^= n >> 17;
+                n ^= n << 5;
+                bad[n as usize % 2400] = true;
+            }
+            let screen = Screenshot::new(60, 40, (0..2400).flat_map(|i| if bad[i] { [130, 0, 255] } else { rgb(i) }).collect());
+            lost += finder.find(&screen, || false).is_none() as usize;
+        }
+        // About 1 in 300 is given up too early, which keeps the search fast. Without the room for chance it is 1 in 16.
+        assert!(lost <= 2, "{lost}");
+    }
+
 
     fn noise(seed: &mut u32) -> u8 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -377,7 +601,7 @@ mod tests {
         assert_eq!(finder.find(&image(400, 300, |_, _| [40, 40, 60]), || false), None);
         assert_eq!(finder.find(&other, || false), None);
         let sizes = Finder::with_sizes(&button.clone().into()).unwrap();
-        assert!((0..3).all(|_| sizes.spot(&image(400, 300, |_, _| [40, 40, 60]), || false).is_none()));
+        assert!((0..LOOKS).all(|_| sizes.spot(&image(400, 300, |_, _| [40, 40, 60]), || false).is_none()));
         // The letters alone, on another background
         assert_eq!(finder.find(&image(80, 40, |x, y| if letters(x, y) { [240; 3] } else { [200, 40, 60] }), || false), None);
         // Picked a bit too wide, so most of the drawing is what is around the button
@@ -404,7 +628,7 @@ mod tests {
         let picture: Picture = sign(1.0, 100.0, 50.0).crop(100, 50, 60, 60).into();
         let looks = |p: &Picture, on: &Screenshot| {
             let f = Finder::with_sizes(p).unwrap();
-            (0..3).find_map(|_| f.spot(on, || false))
+            (0..LOOKS).find_map(|_| f.spot(on, || false))
         };
         for size in [0.88, 0.9, 0.93, 0.97, 1.0, 1.02, 1.05, 1.07, 1.1, 1.13] {
             let (x, y) = looks(&picture, &sign(size, 137.0, 61.0)).unwrap_or_else(|| panic!("not found at {size}"));
@@ -455,12 +679,12 @@ mod tests {
         for ground in [yellow, [70, 60, 10], [35, 15, 8], [90, 140, 200], [120; 3]] {
             let (x, y) = f.spot(&sign(ground, 90, 50), || false).unwrap_or_else(|| panic!("not found on {ground:?}"));
             assert!(x.abs_diff(114) <= 4 && y.abs_diff(74) <= 4, "{ground:?}: {x}, {y}");
-            assert!((0..3).all(|_| f.spot(&image(200, 120, |_, _| ground), || false).is_none()));
+            assert!((0..LOOKS).all(|_| f.spot(&image(200, 120, |_, _| ground), || false).is_none()));
         }
         // Plain light ground, and a light box of the same size
-        assert!((0..3).all(|_| f.spot(&image(200, 120, |_, _| [235, 230, 215]), || false).is_none()));
+        assert!((0..LOOKS).all(|_| f.spot(&image(200, 120, |_, _| [235, 230, 215]), || false).is_none()));
         let square = image(200, 120, |x, y| if (70..120).contains(&x) && (30..80).contains(&y) { [235, 230, 215] } else { [40; 3] });
-        assert!((0..3).all(|_| f.spot(&square, || false).is_none()));
+        assert!((0..LOOKS).all(|_| f.spot(&square, || false).is_none()));
     }
 
     #[test]

@@ -27,8 +27,14 @@ pub fn take(target: Option<&Target>, ours: isize) -> io::Result<Screenshot> {
         Some(t) => win::find(t),
         None => win::front_window(),
     };
-    let place = window.and_then(win::place).ok_or_else(|| io::Error::other("the window is not open"))?;
-    without_ours(place, ours)
+    let (window, place) = window.and_then(|w| Some((w, win::place(w)?))).ok_or_else(|| io::Error::other("the window is not open"))?;
+    // Before and after, in case one opens or closes meanwhile
+    let before = win::windows_over(window, place);
+    let mut shot = without_ours(place, ours)?;
+    for w in before.into_iter().chain(win::windows_over(window, place)) {
+        shot.black_out(w.x - place.x, w.y - place.y, w.width, w.height);
+    }
+    Ok(shot)
 }
 
 /// This part of the screen without our own window
@@ -99,6 +105,15 @@ impl Screenshot {
         Screenshot { width, height, pixels }
     }
 
+    /// Hides this part, which may lie partly outside
+    fn black_out(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        let range = |from: i32, length: i32, size: u32| from.clamp(0, size as i32) as usize..from.saturating_add(length).clamp(0, size as i32) as usize;
+        let (columns, row) = (range(x, width, self.width), self.width as usize * 3);
+        for y in range(y, height, self.height) {
+            self.pixels[y * row..][columns.start * 3..columns.end * 3].fill(0);
+        }
+    }
+
     pub fn size(&self) -> (usize, usize) {
         (self.width as usize, self.height as usize)
     }
@@ -120,6 +135,31 @@ impl Screenshot {
     pub fn crop(&self, x: usize, y: usize, width: usize, height: usize) -> Screenshot {
         let line = |y: usize| &self.pixels[(y * self.width as usize + x) * 3..][..width * 3];
         Screenshot::new(width as u32, height as u32, (y..y + height).flat_map(line).copied().collect())
+    }
+
+    /// Smaller by this much, each pixel the average of the ones it replaces
+    pub(crate) fn shrunk(&self, by: f32) -> Screenshot {
+        let (width, height) = self.size();
+        let new = |size: usize| ((size as f32 / by) as usize).max(1);
+        let part = |at: usize, size: usize| {
+            let from = ((at as f32 * by) as usize).min(size - 1);
+            from..(((at + 1) as f32 * by) as usize).clamp(from + 1, size)
+        };
+        let mut pixels = Vec::with_capacity(new(width) * new(height) * 3);
+        for y in 0..new(height) {
+            for x in 0..new(width) {
+                let (mut sum, mut count) = ([0u32; 3], 0);
+                for y in part(y, height) {
+                    for x in part(x, width) {
+                        let c = self.rgb(x, y);
+                        (0..3).for_each(|i| sum[i] += c[i] as u32);
+                        count += 1;
+                    }
+                }
+                pixels.extend(sum.map(|s| (s / count) as u8));
+            }
+        }
+        Screenshot::new(new(width) as u32, new(height) as u32, pixels)
     }
 
     /// PNG file, made smaller until Discord accepts it
@@ -186,6 +226,16 @@ mod tests {
         assert_eq!(s.pixels, [0, 0, 9, 2, 0, 9, 0, 2, 9, 2, 2, 9]);
         assert_eq!(s.crop(1, 0, 1, 2).pixels, [2, 0, 9, 2, 2, 9]);
         assert!(s.png().unwrap().starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn hides_other_windows() {
+        let mut s = Screenshot::new(4, 3, vec![9; 36]);
+        s.black_out(-5, 1, 7, 1);
+        s.black_out(3, 2, 100, i32::MAX);
+        s.black_out(10, -9, 3, 3);
+        let black: Vec<_> = (0..12).filter(|&i| s.rgb_at(i) == [0; 3]).collect();
+        assert_eq!(black, [4, 5, 11]);
     }
 
     #[test]

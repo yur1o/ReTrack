@@ -1,6 +1,6 @@
 import { T, Icons } from "theme.slint";
 import { Card, Txt, Title, Cap, Kbd, Btn, IconBtn, LinkBtn, Segmented, NumField, Stepper, Switch, ListView, Focus } from "controls.slint";
-import { Api, Mode, View } from "api.slint";
+import { Api, Mode, View, MacroItem } from "api.slint";
 
 // What the window remembers while other views are open
 export global Memory {
@@ -203,6 +203,7 @@ component MacroRow inherits Rectangle {
     in property <bool> renaming;
     in property <bool> asking;
     in property <bool> enabled;
+    callback wheel(length) -> bool;
     callback pick();
     callback edit();
     callback ask();
@@ -221,6 +222,10 @@ component MacroRow inherits Rectangle {
     border-radius: 8px;
     background: root.selected ? T.raised : touch.has-hover && root.enabled ? T.raised.with-alpha(0.5) : transparent;
 
+    // On its own, as the wheel also works while the rows are off
+    TouchArea {
+        scroll-event(e) => { root.wheel(e.delta-y) ? accept : reject }
+    }
     touch := TouchArea {
         enabled: root.enabled;
         clicked => { root.pick(); }
@@ -336,6 +341,12 @@ component MacroList inherits Card {
     property <bool> idle: Api.mode == Mode.idle;
     property <int> renaming: -1;
     property <int> asking: -1;
+    // The rows may have moved
+    property <[MacroItem]> items: Api.macros;
+    changed items => {
+        root.renaming = -1;
+        root.asking = -1;
+    }
 
     function ask(i: int) {
         root.asking = i;
@@ -405,13 +416,19 @@ component MacroList inherits Card {
                 enabled: root.idle;
                 renaming: i == root.renaming;
                 asking: i == root.asking;
+                wheel(y) => { list.wheel(y) }
                 pick => {
                     keys.focus();
                     Api.select(i);
                 }
                 edit => {
+                    let wanted = item.name;
                     if (i != Api.selected) {
                         Api.select(i);
+                    }
+                    // It could not be opened, and the message says why
+                    if (Api.macro-name != wanted) {
+                        return;
                     }
                     Memory.row = 0;
                     Api.view = View.editor;

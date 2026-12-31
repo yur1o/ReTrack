@@ -163,6 +163,10 @@ pub fn delete(m: &mut Macro, rows: &[Row]) {
         }
         !gone
     });
+    // Nothing comes after it, so a movement that goes nowhere holds that time
+    if carry > 0 && !m.steps.is_empty() {
+        m.steps.push(Step { wait: carry, action: Action::MoveBy { dx: 0, dy: 0 } });
+    }
     drop_unused_pictures(m);
 }
 
@@ -361,6 +365,17 @@ mod tests {
             kinds(&mac(&[(0, key(A, true)), (1, key(B, true)), (1, key(A, false)), (1, key(B, false))])),
             [Kind::KeyDown(A), Kind::KeyDown(B), Kind::KeyUp(A), Kind::KeyUp(B)]
         );
+    }
+
+    #[test]
+    fn deleting_a_hold_at_the_end_keeps_its_time() {
+        let mut m = mac(&[(0, mv(1, 1)), (1000, btn(true)), (5000, btn(false))]);
+        let r = rows(&m);
+        delete(&mut m, &r[1..2]);
+        assert_eq!((m.steps.len(), m.duration()), (2, 5_000_000));
+        let r = rows(&m);
+        delete(&mut m, &r);
+        assert!(m.steps.is_empty());
     }
 
     #[test]

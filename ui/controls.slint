@@ -665,6 +665,12 @@ export component DragArea inherits TouchArea {
     }
 }
 
+// The part of the window that scrolls on a small screen
+export global Page {
+    in-out property <length> hidden;
+    in-out property <length> y;
+}
+
 // Slint only creates the rows you can see in something named ListView
 export component ListView inherits Rectangle {
     out property <length> visible-width <=> flick.width;
@@ -674,6 +680,19 @@ export component ListView inherits Rectangle {
     in-out property <length> content-x <=> flick.content-x;
     in-out property <length> content-y <=> flick.content-y;
     property <length> hidden: max(0px, root.content-height - root.height);
+    // The rows ask this first. On a small screen the list moves until its end, and then the page.
+    public function wheel(delta: length) -> bool {
+        if (Page.hidden <= 0px) {
+            return false;
+        }
+        let to = max(-root.hidden, min(0px, root.content-y + delta));
+        if (abs((to - root.content-y) / 1px) > 0.5) {
+            root.content-y = to;
+        } else {
+            Page.y = max(-Page.hidden, min(0px, Page.y + delta));
+        }
+        return true;
+    }
     public function ensure-row-visible(row: int, behavior: ScrollBehavior) { }
     accessible-role: list;
 

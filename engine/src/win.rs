@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow}, System::LibraryLoader::GetModuleHandleW, System::Threading::*,
+    Foundation::*, Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow}, System::LibraryLoader::GetModuleHandleW, System::Threading::*,
     UI::HiDpi::*, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*,
 };
 
@@ -175,9 +175,11 @@ pub fn input(action: Action) -> INPUT {
         // Nothing to send, so an empty movement
         Action::Watch(_) => mouse(0, 0, 0, MOUSEEVENTF_MOVE),
         Action::Key { key, down } => {
+            // Text from the emoji panel or touch keyboard, with the letter where other keys have their scan code
+            let text = key.vk == VK_PACKET;
             // These two share a scan code, and some software keys have none
             let by_vk = key.scan == 0 || matches!(key.vk, VK_PAUSE | VK_NUMLOCK);
-            let mut flags = if by_vk { 0 } else { KEYEVENTF_SCANCODE };
+            let mut flags = if text { KEYEVENTF_UNICODE } else if by_vk { 0 } else { KEYEVENTF_SCANCODE };
             // Hooks call right shift extended, but sending it that way does nothing
             if key.extended && key.vk != VK_RSHIFT {
                 flags |= KEYEVENTF_EXTENDEDKEY;
@@ -188,7 +190,7 @@ pub fn input(action: Action) -> INPUT {
             INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT { wVk: key.vk, wScan: key.scan, dwFlags: flags, time: 0, dwExtraInfo: OUR_INPUT },
+                    ki: KEYBDINPUT { wVk: if text { 0 } else { key.vk }, wScan: key.scan, dwFlags: flags, time: 0, dwExtraInfo: OUR_INPUT },
                 },
             }
         }
@@ -228,13 +230,18 @@ fn title(hwnd: HWND) -> String {
 }
 
 /// A window a person would call a window: no overlays, tool windows, desktop or hidden store apps
-fn is_normal(hwnd: HWND) -> bool {
+/// Counts as visible, but Windows does not show it, such as a sleeping store app
+fn cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) };
+    cloaked != 0
+}
+
+fn is_normal(hwnd: HWND) -> bool {
     unsafe {
-        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         IsWindowVisible(hwnd) != 0
-            && cloaked == 0
+            && !cloaked(hwnd)
             && style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) == 0
             && hwnd != GetShellWindow()
             && !title(hwnd).is_empty()
@@ -358,6 +365,56 @@ pub fn to_front(hwnd: HWND) -> bool {
         }
         GetForegroundWindow() == hwnd && IsIconic(hwnd) == 0
     }
+}
+
+/// The same, but a few pixels past the edge are fine, as fast mouse movements end there
+pub fn near_a_monitor(x: i32, y: i32) -> bool {
+    let near = RECT { left: x.saturating_sub(8), top: y.saturating_sub(8), right: x.saturating_add(9), bottom: y.saturating_add(9) };
+    unsafe { !MonitorFromRect(&near, MONITOR_DEFAULTTONULL).is_null() }
+}
+
+/// False if that monitor was unplugged
+pub fn on_a_monitor(x: i32, y: i32) -> bool {
+    unsafe { !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_null() }
+}
+
+fn shows_at(hwnd: HWND, x: i32, y: i32) -> bool {
+    let mut r = RECT::default();
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && !cloaked(hwnd)
+            && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0
+            && GetWindowRect(hwnd, &mut r) != 0
+            && (r.left..r.right).contains(&x)
+            && (r.top..r.bottom).contains(&y)
+    }
+}
+
+/// Windows of other programs that lie over this place, which is the inside of the window
+pub fn windows_over(hwnd: HWND, p: Place) -> Vec<Place> {
+    let owner = |hwnd| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid
+    };
+    let mut over: Vec<HWND> = vec![];
+    // shortcut: looks every 16 pixels, so it misses a window smaller than that
+    for y in (0..p.height).step_by(16) {
+        for x in (0..p.width).step_by(16) {
+            let mut top = unsafe { GetAncestor(window_at(p.x + x, p.y + y), GA_ROOT) };
+            // Ours is taken out of the picture, so what lies under it counts
+            while !top.is_null() && (is_ours(top) || !shows_at(top, p.x + x, p.y + y)) {
+                top = unsafe { GetWindow(top, GW_HWNDNEXT) };
+            }
+            if !top.is_null() && top != hwnd && !over.contains(&top) && owner(top) != owner(hwnd) {
+                over.push(top);
+            }
+        }
+    }
+    over.into_iter().filter_map(|w| {
+        let mut r = RECT::default();
+        (unsafe { GetWindowRect(w, &mut r) } != 0).then_some(Place { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top })
+    }).collect()
 }
 
 pub fn window_at(x: i32, y: i32) -> HWND {
@@ -534,6 +591,25 @@ mod tests {
     }
 
     /// Which virtual key Windows turns our scan code into
+    #[test]
+    fn text_without_a_key_is_sent_as_text() {
+        for down in [true, false] {
+            let key = Key { scan: '=' as u16, extended: false, vk: VK_PACKET };
+            let sent = unsafe { input(Action::Key { key, down }).Anonymous.ki };
+            assert_eq!((sent.wVk, sent.wScan), (0, '=' as u16));
+            assert_eq!(sent.dwFlags, KEYEVENTF_UNICODE | if down { 0 } else { KEYEVENTF_KEYUP });
+        }
+    }
+
+    #[test]
+    fn places_outside_every_monitor() {
+        let s = screen();
+        assert!(!on_a_monitor(s.x - 100, s.y) && !on_a_monitor(s.x, s.y + s.height + 100));
+        assert!(on_a_monitor(0, 0), "the main monitor starts here");
+        assert!(near_a_monitor(s.x + s.width + 5, 5) || !near_a_monitor(s.x + s.width - 5, 5));
+        assert!(!near_a_monitor(s.x - 100, s.y) && near_a_monitor(5, 5));
+    }
+
     #[test]
     fn every_key_is_sent_as_itself() {
         for vk in 7..=254u16 {

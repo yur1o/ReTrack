@@ -115,7 +115,9 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
     let m = unsafe { &*(data as *const MSLLHOOKSTRUCT) };
     if code >= 0 && m.dwExtraInfo != OUR_INPUT && matches!(message as u32, WM_LBUTTONDOWN | WM_LBUTTONUP) {
         let down = message as u32 == WM_LBUTTONDOWN;
-        if CATCHER.with_borrow_mut(|c| c.click(m.pt.x, m.pt.y, down)) {
+        // A press on our own window is for its Cancel button
+        let ours = down && win::is_ours(win::window_at(m.pt.x, m.pt.y));
+        if !ours && CATCHER.with_borrow_mut(|c| c.click(m.pt.x, m.pt.y, down)) {
             stop_when_finished();
             return 1;
         }
@@ -150,8 +152,8 @@ impl Catcher {
             self.passed.retain(|vk| *vk != key.vk);
             let Some(at) = self.swallowed.iter().position(|vk| *vk == key.vk) else { return false };
             self.swallowed.remove(at);
-            // A modifier let go without any other key
-            if !self.decided {
+            // A modifier let go without any other key. The left ctrl that Windows adds to AltGr is not one.
+            if !self.decided && key.scan != 0x21d {
                 self.catch(key);
             }
             return true;
@@ -243,6 +245,16 @@ mod tests {
         assert!(c.key(k(VK_ESCAPE), true) && !c.finished());
         assert!(c.key(k(VK_ESCAPE), false) && c.finished());
         assert_eq!(c.caught, None);
+    }
+
+    #[test]
+    fn altgr_is_not_its_added_ctrl() {
+        let (ctrl, alt) = (Key { scan: 0x21d, extended: false, vk: VK_LCONTROL }, k(VK_RMENU));
+        let mut c = Catcher::default();
+        for (key, down) in [(ctrl, true), (alt, true), (ctrl, false), (alt, false)] {
+            assert!(c.key(key, down));
+        }
+        assert!(c.finished() && matches!(c.caught, Some(Caught::Key(_, key)) if key == alt));
     }
 
     #[test]

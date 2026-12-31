@@ -241,7 +241,15 @@ pub(crate) fn write_safely(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&temp, path)
+        let mut tries = 0;
+        loop {
+            match fs::rename(&temp, path) {
+                // Access denied or in use: another program may have it open for a moment
+                Err(e) if tries < 5 && matches!(e.raw_os_error(), Some(5 | 32)) => tries += 1,
+                result => return result,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -254,6 +262,20 @@ pub(crate) mod tests {
     use super::*;
     use crate::model::Target;
     use std::path::PathBuf;
+
+    #[test]
+    fn saving_waits_for_a_program_that_reads_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temp("busy").join("a.json");
+        fs::write(&path, "old").unwrap();
+        // Others may read and write it, but not replace it
+        let reader = fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        let reading = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(80)); drop(reader); });
+        write_safely(&path, b"new").unwrap();
+        reading.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     /// An empty temporary folder
     pub(crate) fn temp(name: &str) -> PathBuf {

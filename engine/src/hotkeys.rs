@@ -120,8 +120,14 @@ fn modifiers(key: &Hotkey) -> u32 {
     [(key.ctrl, MOD_CONTROL), (key.alt, MOD_ALT), (key.shift, MOD_SHIFT)].iter().filter(|m| m.0).map(|m| m.1).sum()
 }
 
-/// The modifiers these hotkeys have while the macro holds some of its own
-fn more_modifiers(keys: &[Option<Hotkey>], positions: &[usize], m: &Macro) -> Vec<(usize, u32)> {
+/// The first of these hotkeys that the macro presses itself
+pub fn played(keys: &[Option<Hotkey>], positions: &[usize], m: &Macro) -> Option<usize> {
+    let played = sets_and_played(m).1;
+    positions.iter().copied().find(|&id| keys.get(id).copied().flatten().is_some_and(|k| played.contains(&(k.vk, modifiers(&k)))))
+}
+
+/// The modifiers a macro holds, and its other keys with those they are pressed with
+fn sets_and_played(m: &Macro) -> (Vec<(u16, u32)>, Vec<(u16, u32)>) {
     let (mut held, mut sets, mut played) = (Vec::new(), Vec::new(), Vec::new());
     for step in &m.steps {
         let Action::Key { key: Key { vk, .. }, down } = step.action else { continue };
@@ -143,6 +149,12 @@ fn more_modifiers(keys: &[Option<Hotkey>], positions: &[usize], m: &Macro) -> Ve
             list.push(item);
         }
     }
+    (sets, played)
+}
+
+/// The modifiers these hotkeys have while the macro holds some of its own
+fn more_modifiers(keys: &[Option<Hotkey>], positions: &[usize], m: &Macro) -> Vec<(usize, u32)> {
+    let (sets, played) = sets_and_played(m);
     let mut more = Vec::new();
     for &id in positions {
         let Some(Some(key)) = keys.get(id) else { continue };
@@ -252,6 +264,15 @@ mod tests {
         assert_eq!(more_modifiers(&[f3, shift], &[0], &sprint), []);
         // A macro that plays Shift+F3 must not stop itself
         assert_eq!(more_modifiers(&[f3], &[0], &macro_of(&[(VK_LSHIFT, true), (VK_F3, true)])), []);
+    }
+
+    #[test]
+    fn finds_a_hotkey_the_macro_presses() {
+        let keys = [None, Some(plain(VK_F3)), Some(Hotkey { shift: true, ..plain(VK_F4) })];
+        assert_eq!(played(&keys, &[1, 2], &macro_of(&[(VK_F4, true), (VK_F4, false)])), None);
+        assert_eq!(played(&keys, &[1, 2], &macro_of(&[(VK_LSHIFT, true), (VK_F3, true)])), None);
+        assert_eq!(played(&keys, &[1, 2], &macro_of(&[(VK_LSHIFT, true), (VK_F4, true)])), Some(2));
+        assert_eq!(played(&keys, &[1, 2], &macro_of(&[(VK_F3, true)])), Some(1));
     }
 
     #[test]

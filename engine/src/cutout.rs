@@ -73,6 +73,8 @@ impl Cutout {
         let (x, y) = (s.last.0.floor(), s.last.1.floor());
         if !s.moved && x >= 0.0 && y >= 0.0 && (x as usize) < width && (y as usize) < height {
             self.change(|p| fill(p, y as usize * width + x as usize, s.keep, s.reach, &mut vec![false; width * height]));
+        } else if s.moved {
+            self.forget_nothing();
         }
     }
 
@@ -107,6 +109,11 @@ impl Cutout {
     fn change(&mut self, f: impl FnOnce(&mut Picture)) {
         self.remember();
         f(&mut self.picture);
+        self.forget_nothing();
+    }
+
+    /// Undo must always change something
+    fn forget_nothing(&mut self) {
         if self.undo.last() == Some(&self.picture.used) {
             self.undo.pop();
         }
@@ -197,6 +204,10 @@ mod tests {
         cut.drag((30.5, 3.5));
         cut.release();
         assert!((1580..1590).contains(&used(&cut)));
+        // One that changes nothing is none
+        cut.press((10.5, 3.5), 3.0, true, 8);
+        cut.drag((30.5, 3.5));
+        cut.release();
         // One stroke is one undo
         cut.undo();
         assert_eq!(used(&cut), 1560);
